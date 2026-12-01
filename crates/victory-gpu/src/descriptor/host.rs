@@ -3942,10 +3942,7 @@ impl HostHeap {
                 *views = Some(ListViews::new()?);
             }
             let views = views.as_mut()?;
-            if views.recording != recording {
-                views.recording = recording;
-                views.made.clear();
-            }
+            views.enter(recording);
             let twins = self.twins.get(index as usize).is_some();
             let emit = |made: &ListView, views: &ListViews| -> (Listed, Option<View>) {
                 #[cfg(feature = "diagnostics")]
@@ -3972,11 +3969,15 @@ impl HostHeap {
                 let view = need_view(made.listed).then(|| made.view.clone());
                 (made.listed, view)
             };
-            if let Some(made) = views.made.get(&words) {
+            if let Some(made) = views.made.get(&(recording, words)) {
+                views.counts[1] += 1;
+                if made.visit != views.visit {
+                    views.counts[2] += 1;
+                }
                 return Some(emit(made, views));
             }
             let view = super::view_at(words[1], words[2])?;
-            let at = 2 * views.made.len() as u32;
+            let at = views.next;
             // (A constant buffer's bytes are copied for each draw.)
             if at >= ListViews::SLOTS || matches!(view, View::Constant(..)) {
                 return None;
@@ -3990,9 +3991,11 @@ impl HostHeap {
                 ready: (0, 0, false),
                 tabled: None,
             };
-            let entry = ListView { view, at, twin, stride_word, kept, listed };
+            let entry = ListView { view, at, twin, stride_word, kept, listed, visit: views.visit };
             let result = emit(&entry, views);
-            views.made.insert(words, entry);
+            views.made.insert((recording, words), entry);
+            views.next = at + 2;
+            views.counts[0] += 1;
             Some(result)
         })
     }
@@ -7818,10 +7821,12 @@ struct ListView {
     stride_word: u32,
     kept: Kept,
     listed: Listed,
+    /// The thread's visit to its recording it was made in ([`ListViews::visit`]).
+    visit: u32,
 }
 
-/// The descriptors a thread made for one recording of a list, by the record
-/// they were made from, in a heap the card does not see.
+/// The descriptors a thread made for the recordings of lists it translated last, by the
+/// recording and the record they were made from, in a heap the card does not see.
 ///
 /// The title's culling and lighting dispatches each bind a table of their own
 /// that differs in one constant buffer, and the same thirty views beside it:
@@ -7830,16 +7835,83 @@ struct ListView {
 /// frame waits for last (timeline waits-2: 24 of 65 ms). Here a list makes a
 /// view once, as it makes a table once (`crate::draw::State::tables`), and
 /// copies its descriptor.
+///
+/// A list's calls come to the translating threads in pieces of 1,024 words (`list::thin`), and
+/// a big list's pieces go to whichever thread is free: 418 pieces of 202 lists a frame (perf9,
+/// 2026-12-01). The views were kept for one recording, the one the thread translated last, and
+/// made anew whenever a thread came back to a list after a piece of another. They are kept now
+/// for the last [`keep_recordings`] recordings the thread translated, and started over only when
+/// it comes to one more, or to a new one with the heap three quarters full.
 struct ListViews {
-    recording: u64,
+    /// The recordings whose views are kept, and the one being translated last.
+    recordings: Vec<u64>,
+    current: u64,
+    /// Visits to recordings: one more each time the thread comes to a recording that is not the
+    /// one it translated last.
+    visit: u32,
     heap: ID3D12DescriptorHeap,
     step: usize,
     start: usize,
-    made: std::collections::HashMap<[u32; 3], ListView, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// The next slot free in the heap.
+    next: u32,
+    made: std::collections::HashMap<(u64, [u32; 3]), ListView, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// Since they were last added to [`LIST_VIEW_COUNTS`]: views made, views copied, of those
+    /// the ones made in an earlier visit to the recording.
+    counts: [u64; 3],
+}
+
+/// Views made in lists' tables, views copied, of those the ones made in an earlier visit to their
+/// recording ([`ListViews`]), and the times a thread's views were started over: since the last
+/// line of the log ([`list_views_line`]).
+static LIST_VIEW_COUNTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// How many recordings' views a translating thread keeps (`VICTORY_LIST_VIEWS_KEEP`, 8 when
+/// unset; 1: only the one translated last, as before).
+fn keep_recordings() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("VICTORY_LIST_VIEWS_KEEP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8).clamp(1, 32))
+}
+
+/// For the frame-rate line: views made and copied in lists' tables per frame.
+pub(crate) fn list_views_line(frames: f64) -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let [made, copied, kept, over] = [0, 1, 2, 3].map(|i| LIST_VIEW_COUNTS[i].swap(0, Relaxed) as f64 / frames);
+    format!(
+        "views in lists' tables per frame: {made:.0} made, {copied:.0} copied ({kept:.0} of those made in an earlier piece of the list, VICTORY_LIST_VIEWS_KEEP={}); a thread's views started over {over:.1} times",
+        keep_recordings()
+    )
 }
 
 impl ListViews {
     const SLOTS: u32 = 8192;
+
+    /// The thread translates `recording` now: what it keeps of others is started over if it
+    /// keeps as many as it may, or the heap is three quarters full.
+    fn enter(&mut self, recording: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if recording == self.current {
+            return;
+        }
+        self.current = recording;
+        self.visit = self.visit.wrapping_add(1);
+        for (i, n) in self.counts.iter_mut().enumerate() {
+            if *n > 0 {
+                LIST_VIEW_COUNTS[i].fetch_add(std::mem::take(n), Relaxed);
+            }
+        }
+        if self.recordings.iter().any(|&r| r == recording) {
+            return;
+        }
+        if self.recordings.len() >= keep_recordings() || self.next >= Self::SLOTS / 4 * 3 {
+            if !self.made.is_empty() {
+                LIST_VIEW_COUNTS[3].fetch_add(1, Relaxed);
+            }
+            self.made.clear();
+            self.recordings.clear();
+            self.next = 0;
+        }
+        self.recordings.push(recording);
+    }
 
     fn new() -> Option<ListViews> {
         let host = host()?;
@@ -7855,7 +7927,17 @@ impl ListViews {
                 .ok()?;
             let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
-            Some(ListViews { recording: 0, heap, step, start, made: Default::default() })
+            Some(ListViews {
+                recordings: Vec::with_capacity(32),
+                current: 0,
+                visit: 0,
+                heap,
+                step,
+                start,
+                next: 0,
+                made: Default::default(),
+                counts: [0; 3],
+            })
         }
     }
 
@@ -7872,8 +7954,8 @@ thread_local! {
 /// Notes what is known of the record `words` in `recording`.
 pub(crate) fn note_listed(recording: u64, words: [u32; 3], listed: Listed) {
     LIST_VIEWS.with(|views| {
-        if let Some(views) = views.borrow_mut().as_mut().filter(|v| v.recording == recording)
-            && let Some(made) = views.made.get_mut(&words)
+        if let Some(views) = views.borrow_mut().as_mut()
+            && let Some(made) = views.made.get_mut(&(recording, words))
         {
             made.listed = listed;
         }

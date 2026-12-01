@@ -520,6 +520,7 @@ pub(crate) fn line(frames: f64) {
         s[5] / 1000.0,
         in_order()
     );
+    tracing::info!("{}", crate::descriptor::host::list_views_line(frames));
 }
 
 #[inline]
