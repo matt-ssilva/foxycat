@@ -730,7 +730,19 @@ fn once() -> bool {
 /// lanes of folded multiplications over 64 bytes at a time. (Not a
 /// cryptographic one, which took 0.27 ms a megabyte, four times the detiling
 /// it was to spare; nobody makes up textures to collide.)
+/// Microseconds spent detiling textures into their staging buffers and hashing title memory
+/// for them, all threads, since the frame-rate line last took them: the parts of a texture
+/// refresh that are not waiting or reading, to find which is worth moving to the card.
+pub(crate) static REFRESH_PARTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 pub(crate) fn digest(bytes: &[u8]) -> Digest {
+    let started = std::time::Instant::now();
+    let d = digest_of(bytes);
+    REFRESH_PARTS[1].fetch_add(started.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+    d
+}
+
+fn digest_of(bytes: &[u8]) -> Digest {
     const K: [u64; 8] = [
         0xa076_1d64_78bd_642f,
         0xe703_7ed1_a0b4_28db,
@@ -1807,6 +1819,12 @@ impl Staging {
 
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
     fn detile(&self, tiled: &[u8]) {
+        let started = std::time::Instant::now();
+        self.detile_into(tiled);
+        REFRESH_PARTS[0].fetch_add(started.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn detile_into(&self, tiled: &[u8]) {
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
         // Levels on demand: which levels are the title's is judged here,
         // once, for what the staging buffer holds from now on. The step
