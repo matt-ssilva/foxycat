@@ -1951,8 +1951,12 @@ unsafe fn note(this: Ptr, cmd: impl FnOnce(&Recorder) -> Cmd) {
 unsafe extern "system" fn list_close(this: Ptr) -> HRESULT {
     // SAFETY: as above.
     unsafe {
+        // The state is found before the list is closed, and only while the list points at our
+        // shim: after its own Close the runtime may have pointed it at another table, and the
+        // state read through that is not ours (seen on an RTX 3060 Ti: a lock inside D3D12Core).
+        let found = if hook::ours(this) { of(this) } else { None };
         let hr = own!(this, ID3D12GraphicsCommandList_Vtbl.Close)(this);
-        if let Some((_, state)) = of(this) {
+        if let Some((_, state)) = found {
             let mut inner = lock(&state.inner);
             let bytes = std::mem::take(&mut inner.bytes);
             let changes = Arc::new(std::mem::take(&mut inner.changes));
