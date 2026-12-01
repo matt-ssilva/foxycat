@@ -7865,11 +7865,13 @@ struct ListViews {
 /// line of the log ([`list_views_line`]).
 static LIST_VIEW_COUNTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
-/// How many recordings' views a translating thread keeps (`VICTORY_LIST_VIEWS_KEEP`, 8 when
-/// unset; 1: only the one translated last, as before).
+/// How many recordings' views a translating thread keeps (`VICTORY_LIST_VIEWS_KEEP`, 1 when
+/// unset: only the one translated last). perf10 kept 8 and none of them was asked for again: a
+/// list's pieces stay on the thread that took its first while the title writes faster than the
+/// threads translate (0 to 20 views a frame of 30,000 made, 2026-12-01).
 fn keep_recordings() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| std::env::var("VICTORY_LIST_VIEWS_KEEP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8).clamp(1, 32))
+    *N.get_or_init(|| std::env::var("VICTORY_LIST_VIEWS_KEEP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1).clamp(1, 32))
 }
 
 /// For the frame-rate line: views made and copied in lists' tables per frame.
