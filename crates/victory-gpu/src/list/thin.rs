@@ -456,7 +456,10 @@ fn back_list(kind: u32) -> This {
 }
 
 fn start() {
-    let threads = std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).clamp(1, 32);
+    // Eight, or on a small processor half its logical processors less one (five on twelve): on a
+    // Ryzen 5 3600X the eight together took 2.7 cores of a 6-core processor (profile, 2026-12-01).
+    let default = if crate::cores::small() { (crate::cores::logical() / 2).saturating_sub(1).max(2) } else { 8 };
+    let threads = std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default).clamp(1, 32);
     for i in 0..threads {
         let worker = move || {
             crate::cores::keep_many_on_fast_cores("victory-list");

@@ -929,6 +929,42 @@ pub(crate) static ALIVE: [std::sync::atomic::AtomicU64; 8] = [const { std::sync:
 /// makes at its start).
 pub(crate) static LISTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Host lists alive (made and not yet let go): idle in the pool, recording, or in the air.
+pub(crate) static HOST_LISTS_ALIVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The process's private bytes and working set.
+fn memory_counters() -> (u64, u64) {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut c = PROCESS_MEMORY_COUNTERS {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: our own process and a sized structure.
+    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+    (c.PagefileUsage as u64, c.WorkingSetSize as u64)
+}
+
+/// Every tenth frame-rate line, in every build: the process's memory and the host lists, so
+/// what a change does to the RAM a run needs can be read from a release run's log.
+fn memory_line() {
+    static LINES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static MADE_BEFORE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if !LINES.fetch_add(1, Ordering::Relaxed).is_multiple_of(10) {
+        return;
+    }
+    let (private, set) = memory_counters();
+    let made = LISTS[0].load(Ordering::Relaxed);
+    let new = made - MADE_BEFORE.swap(made, Ordering::Relaxed);
+    let (idle, most) = crate::list::idle_counts();
+    tracing::info!(
+        "process memory: {} MB private, {} MB in RAM; host lists {} alive, {idle} idle of at most {most} (VICTORY_LIST_IDLE), {new} made since the last such line",
+        private >> 20,
+        set >> 20,
+        HOST_LISTS_ALIVE.load(Ordering::Relaxed),
+    );
+}
+
 /// The process's private bytes (diagnostics: around the making of lists).
 #[cfg(feature = "diagnostics")]
 fn private_bytes() -> u64 {
@@ -1527,6 +1563,7 @@ static PRELUDES: Mutex<Vec<Prelude>> = Mutex::new(Vec::new());
 
 impl Drop for HostList {
     fn drop(&mut self) {
+        HOST_LISTS_ALIVE.fetch_sub(1, Ordering::Relaxed);
         if self.prelude.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
             PRELUDES_ALIVE.fetch_sub(1, Ordering::Relaxed);
         }
@@ -4639,6 +4676,7 @@ fn late_line(frames: f64) {
         );
     }
     card_steps::log(frames);
+    memory_line();
     crate::port::log(frames);
     crate::picked::log(frames);
     #[cfg(feature = "diagnostics")]
@@ -4995,6 +5033,9 @@ impl Host {
         let before = private_bytes();
         let list = self.make_list();
         LISTS[0].fetch_add(1, Ordering::Relaxed);
+        if list.is_ok() {
+            HOST_LISTS_ALIVE.fetch_add(1, Ordering::Relaxed);
+        }
         // (May shrink while a list is made, on another thread's account:
         // added as it is, the sum is what counts.)
         #[cfg(feature = "diagnostics")]

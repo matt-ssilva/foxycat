@@ -1976,7 +1976,11 @@ fn wide_threads() -> usize {
         if let Some(n) = asked {
             tracing::info!(n, "threads kept for refreshes on several threads (VICTORY_WIDE_THREADS)");
         }
-        asked.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get() * 3 / 8).clamp(2, 8))
+        // On a small processor half of them: their work is what the submitting thread waits
+        // for, and 6 of 12 on a Ryzen 5 3600X took its refreshes from 22 to 15-18 ms a frame
+        // (runs of 2026-12-01).
+        let n = crate::cores::logical();
+        asked.unwrap_or_else(|| if crate::cores::small() { (n / 2).clamp(2, 8) } else { (n * 3 / 8).clamp(2, 8) })
     })
 }
 

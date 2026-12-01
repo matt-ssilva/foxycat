@@ -104,7 +104,7 @@ fn placed_order() -> bool {
 }
 
 /// Whether a fill behind a copy at its place in a list that reads only bytes the copy writes is
-/// done on the card out of the bytes the copy reads (`VICTORY_PLACED_READS=1`; off: the
+/// done on the card out of the bytes the copy reads (on; `VICTORY_PLACED_READS=0`: the
 /// submission is refused for it, [`BEHIND_PLACED`], and waits until the flights have landed).
 ///
 /// In an early cutscene this was the one reason submissions were refused for:
@@ -113,7 +113,10 @@ fn placed_order() -> bool {
 /// frame where the title asks for 33.3).
 fn placed_reads() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_PLACED_READS"))
+    // On by default since 2026-12-01 (with the guard of [`placed_read_on_cpu`] looking behind
+    // the copy only): on a Ryzen 5 3600X with an RTX 3060 Ti, waits for the card of 13-27 ms a
+    // frame went to none, in four runs without the faults seen before the guard.
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_READS").is_none_or(|v| v != "0"))
 }
 
 /// Fills of `does` that stand behind a copy at its place, read nothing but bytes it writes and
@@ -263,7 +266,7 @@ const BETWEEN: u64 = 4 << 20;
 const MOST: usize = 16384;
 
 /// The most bytes between two places of one host copy read by one copy into
-/// the buffer between (`VICTORY_CARD_STEPS_JOIN`, 4096 when unset; 0: each
+/// the buffer between (`VICTORY_CARD_STEPS_JOIN`, 16384 when unset; 0: each
 /// place its own copy, as before).
 ///
 /// A frame's 2,000-5,000 fills of constant buffers read some hundreds of
@@ -276,7 +279,9 @@ const MOST: usize = 16384;
 fn join_gap() -> usize {
     static GAP: OnceLock<usize> = OnceLock::new();
     *GAP.get_or_init(|| {
-        std::env::var("VICTORY_CARD_STEPS_JOIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(4096)
+        // 16 KiB since 2026-12-01: the card's copies were a tenth of the submitting thread's time
+        // in the driver on an RTX 3060 Ti; the gaps copied cost the card little.
+        std::env::var("VICTORY_CARD_STEPS_JOIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(16384)
     })
 }
 

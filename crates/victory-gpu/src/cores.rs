@@ -31,6 +31,22 @@ fn cpu_sets() -> Vec<(u32, u8, u8)> {
     sets
 }
 
+/// The logical processors the process may run on, worked out once (asking Windows each time
+/// costs: it reads the process's affinity).
+pub(crate) fn logical() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::thread::available_parallelism().map_or(4, |n| n.get()))
+}
+
+/// Whether the processor is a small one (12 logical processors or fewer: six cores with two
+/// threads each, or fewer cores): the layer's own pools are sized down on it, so the title's
+/// threads, the driver's and ours do not stand in line for the same cores. Defaults chosen
+/// on a 16- or 24-thread processor left a Ryzen 5 3600X with threads woken and not running
+/// for up to 28 ms of a frame's chain (timeline, 2026-12-01).
+pub(crate) fn small() -> bool {
+    logical() <= 12
+}
+
 /// The sets of the fastest class, if there are slower ones too.
 fn fast_of(sets: &[(u32, u8, u8)]) -> Vec<u32> {
     let best = sets.iter().map(|c| c.1).max().unwrap_or(0);

@@ -543,6 +543,10 @@ fn worker_count(asked: Option<usize>, processors: usize) -> usize {
 fn worker_count_for(asked: Option<usize>, processors: usize, limited_ram: bool) -> usize {
     match asked {
         Some(n) => n.clamp(1, 64),
+        // A third on 12 logical processors or fewer (at least three): with eight on a Ryzen 5
+        // 3600X, they and the driver's own compiler threads held most of the processor while
+        // the title ran (profile, 2026-12-01).
+        None if processors <= 12 => (processors / 3).max(3),
         None if limited_ram => (processors * 3 / 4).clamp(2, 8),
         None => (processors * 2 / 3).clamp(2, 16),
     }
@@ -679,7 +683,9 @@ mod tests {
         assert_eq!(worker_count(None, 64), 16);
         assert_eq!(worker_count(Some(0), 24), 1);
         assert_eq!(worker_count(Some(20), 24), 20);
-        assert_eq!(worker_count_for(None, 8, true), 6);
+        assert_eq!(worker_count_for(None, 8, true), 3);
+        assert_eq!(worker_count_for(None, 12, true), 4);
+        assert_eq!(worker_count(None, 12), 4);
         assert_eq!(worker_count_for(None, 16, true), 8);
         assert_eq!(worker_count_for(None, 24, true), 8);
         assert_eq!(worker_count_for(Some(12), 8, true), 12);

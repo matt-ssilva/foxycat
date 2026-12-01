@@ -309,6 +309,22 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 #[cfg(windows)]
 const IDLE_MOST: (usize, u64) = (512, 256 << 20);
 
+/// The most host lists kept idle: [`IDLE_MOST`], or `VICTORY_LIST_IDLE=<n>` (16 to 4096): each
+/// keeps its command allocators' memory, as large as the longest list it recorded.
+#[cfg(windows)]
+fn idle_most() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_LIST_IDLE").ok().and_then(|v| v.trim().parse::<usize>().ok()).map_or(IDLE_MOST.0, |n| n.clamp(16, 4096))
+    })
+}
+
+/// Host lists idle now, and the most kept ([`idle_most`]).
+#[cfg(windows)]
+pub(crate) fn idle_counts() -> (usize, usize) {
+    (IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len(), idle_most())
+}
+
 /// Whether host lists that have run are used again (on by default;
 /// `VICTORY_LIST_POOL=0`: each is made new and thrown away, as before).
 #[cfg(windows)]
@@ -351,7 +367,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         if !ran.contains(&i) {
             continue;
         }
-        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= idle_most() {
             // Its submission has run: its prelude serves another list.
             host.give_prelude();
             continue;
@@ -361,7 +377,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         host.reset();
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+        if idle.0.len() < idle_most() && idle.1 + bytes <= IDLE_MOST.1 {
             idle.0.push(Idle(host, bytes));
             idle.1 += bytes;
         }
