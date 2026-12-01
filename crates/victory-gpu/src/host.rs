@@ -4711,7 +4711,9 @@ mod panel;
 mod place;
 mod send;
 pub(crate) use send::{goes_as_words, words_under};
-#[cfg(feature = "diagnostics")]
+// The card's own stamps around submissions (`VICTORY_CARD_SPANS=1`) are in every build: the
+// build that is played is the one whose card time is measured.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) mod spans;
 mod torn;
 #[cfg(feature = "diagnostics")]
@@ -6637,7 +6639,6 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         let sending = crate::timeline::ticks();
-        #[cfg(feature = "diagnostics")]
         if let Some([front, behind]) = self.span_lists() {
             h.lists.insert(0, Some(front));
             h.lists.push(Some(behind));
@@ -7229,7 +7230,6 @@ impl Host {
         let sending = crate::timeline::ticks();
         if late {
             *submitted += 1;
-            #[cfg(feature = "diagnostics")]
             if let Some([front, behind]) = self.span_lists() {
                 lists.insert(0, Some(front));
                 lists.push(Some(behind));
@@ -11023,7 +11023,6 @@ impl Meter {
         crate::streamline::line(frames);
         card_clock_line(frames, ms);
         two_queues::line(frames);
-        #[cfg(feature = "diagnostics")]
         spans::line(frames);
         crate::shadow::back_line(frames);
         submit_split_line(frames);
