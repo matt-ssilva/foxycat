@@ -96,6 +96,10 @@ pub(crate) struct Staging {
     /// (`title_memory_reading`) instead of taking `no_wait()` /
     /// `refresh_unlocked()` or the 30-frame partial-read throttle.
     exact: std::sync::atomic::AtomicBool,
+    /// Refreshes in a row that read the texture and found nothing new, and the frame before
+    /// which the next refresh reads nothing ([`backoff`]).
+    quiet: std::sync::atomic::AtomicU32,
+    rest_until: std::sync::atomic::AtomicU64,
 }
 
 /// What a texture's staging buffer holds: the hash of the memory detiled
@@ -735,6 +739,21 @@ fn once() -> bool {
 /// refresh that are not waiting or reading, to find which is worth moving to the card.
 pub(crate) static REFRESH_PARTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Whether a texture that refreshes read again and again and found nothing new in rests some
+/// frames before the next read (`VICTORY_TEXTURE_BACKOFF`, on unless `0`): after one, two and
+/// three such reads in a row 1, 2 and 4 frames, back to none when a read finds new bytes; a
+/// refresh that must be exact reads at once. On a Ryzen 5 3600X 90 to 99 % of what texture
+/// refreshes read of title memory, 14 to 41 MB a frame, was in reads that found nothing new
+/// (perf8's log, 2026-12-01): pages flagged written while the texture's bytes stayed the same.
+/// What it changes: a change that comes while a texture rests is seen up to 4 frames later.
+fn backoff() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_BACKOFF").is_none_or(|v| v != "0"))
+}
+
+/// Refreshes skipped resting ([`backoff`]), and bytes read for nothing that set a rest.
+pub(crate) static BACKOFF: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 thread_local! {
     /// Whether the refresh running on this thread detiled (its texture's bytes had changed).
     static DETILED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -788,11 +807,15 @@ pub(crate) fn read_most_line(frames: f64) {
             )
         })
         .collect();
+    let skipped = BACKOFF[0].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames;
+    let rested = BACKOFF[1].swap(0, std::sync::atomic::Ordering::Relaxed);
     tracing::info!(
-        "texture refreshes read per frame: {:.1} MB of title memory from {} textures, {:.1} MB of it in refreshes that found nothing new; most: {}",
+        "texture refreshes read per frame: {:.1} MB of title memory from {} textures, {:.1} MB of it in refreshes that found nothing new \
+         ({:.1} MB of those set a rest, {skipped:.1} refreshes skipped resting: VICTORY_TEXTURE_BACKOFF); most: {}",
         mb(total),
         all.len(),
         mb(unchanged),
+        mb(rested),
         top.join("; ")
     );
 }
@@ -1547,10 +1570,27 @@ impl Staging {
         let started = std::time::Instant::now();
         let _texture = crate::timeline::span("a texture's refresh");
         DETILED.with(|d| d.set(false));
+        // A texture read again and again for nothing rests some frames ([`backoff`]), unless a
+        // refresh must be exact.
+        let frame = crate::frame::current();
+        if backoff() && !self.exact.load(Relaxed) && frame < self.rest_until.load(Relaxed) {
+            BACKOFF[0].fetch_add(1, Relaxed);
+            return;
+        }
         let read = self.refresh_now();
         if read > 0 {
             let d = &self.layout.desc;
-            note_read(self.memory as usize, read, DETILED.with(std::cell::Cell::get), [d.width, d.height, d.depth, d.mips, d.element_bytes, d.block]);
+            let changed = DETILED.with(std::cell::Cell::get);
+            note_read(self.memory as usize, read, changed, [d.width, d.height, d.depth, d.mips, d.element_bytes, d.block]);
+            if changed {
+                self.quiet.store(0, Relaxed);
+                self.rest_until.store(0, Relaxed);
+            } else {
+                // 1, 2, 4 frames of rest after one, two, three reads for nothing; at most 4.
+                let quiet = self.quiet.fetch_add(1, Relaxed).min(2);
+                self.rest_until.store(frame + (1u64 << quiet), Relaxed);
+                BACKOFF[1].fetch_add(read as u64, Relaxed);
+            }
         }
         let preparing = &crate::host::PREPARING;
         preparing[2].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
@@ -2404,6 +2444,8 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         judged: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
         waiting: std::sync::atomic::AtomicU64::new(0),
         exact: std::sync::atomic::AtomicBool::new(BAKING.get()),
+        quiet: std::sync::atomic::AtomicU32::new(0),
+        rest_until: std::sync::atomic::AtomicU64::new(0),
     });
     map.insert(resource as usize, s.clone());
     Some(s)
