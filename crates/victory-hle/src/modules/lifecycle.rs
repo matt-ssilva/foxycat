@@ -239,6 +239,34 @@ fn hook(hwnd: HWND) {
         wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
     }
+    label(hwnd);
+}
+
+/// The build of the layer, set when it is compiled (`FOXYCAT_BUILD`, e.g. `perf6`).
+pub const BUILD: &str = match option_env!("FOXYCAT_BUILD") {
+    Some(build) => build,
+    None => "dev",
+};
+
+/// A top-level title window's caption names the layer's build after the title's own text, so a
+/// screenshot or a look at the taskbar says which build ran.
+fn label(hwnd: HWND) {
+    // SAFETY: a window this thread just created; the buffers are sized for the calls.
+    unsafe {
+        if !wm::GetParent(hwnd).is_null() {
+            return;
+        }
+        let mut text = [0u16; 256];
+        let n = wm::GetWindowTextW(hwnd, text.as_mut_ptr(), text.len() as i32).max(0) as usize;
+        let mut caption: Vec<u16> = text[..n].to_vec();
+        if !caption.is_empty() {
+            caption.extend(" \u{2014} ".encode_utf16());
+        }
+        caption.extend(format!("foxycat {BUILD}").encode_utf16());
+        caption.push(0);
+        wm::SetWindowTextW(hwnd, caption.as_ptr());
+    }
+    tracing::info!(build = BUILD, "foxycat build named in the title window's caption");
 }
 
 /// The console does not sleep while a title runs; Windows does, and a
