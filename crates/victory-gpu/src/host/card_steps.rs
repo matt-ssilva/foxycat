@@ -190,22 +190,66 @@ const PLACED_READER: &str = "a step other than a fill done on the card reads wha
 /// had the submission refused, and it waited; with them out of the way nothing did.
 /// Seen as one character's skin drawn as coloured noise for some seconds in an early scene (runs
 /// d1 and rel2b of 2026-11-27, not in v5q and v6q with the same switches).
+///
+/// Only steps behind the copy count (`VICTORY_PLACED_AHEAD=0`: every step, as before): one ahead of
+/// it reads its destination as it was before the copy, and title memory holds that (what flights
+/// write there makes the step one to be done on the card, which [`plan`] sees to on its own).
 fn placed_read_on_cpu(does: &[Does], written: &[(usize, usize)]) -> bool {
-    does.iter().enumerate().any(|(p, d)| {
+    let only_behind = placed_ahead();
+    let mut found = None;
+    let mut ahead = false;
+    for (p, d) in does.iter().enumerate() {
         let Does::Placed { dst, src, len } = *d else {
-            return false;
+            continue;
         };
         if !touches(written, src, src + len) && !touches(written, dst, dst + len) {
-            return false;
+            continue;
         }
         let to = (dst, dst + len);
-        does.iter().enumerate().any(|(i, r)| match *r {
-            Does::Read { from, to: end, .. } => meet((from, end), to),
-            Does::Copy { src, len: n, .. } | Does::Fill { src, len: n, .. } => meet((src, src + n), to),
-            Does::Placed { src, len: n, .. } => i != p && meet((src, src + n), to),
-            _ => false,
-        })
-    })
+        for (i, r) in does.iter().enumerate() {
+            let kind = match *r {
+                Does::Read { from, to: end, .. } if meet((from, end), to) => 0,
+                Does::Copy { src, len: n, .. } if meet((src, src + n), to) => 1,
+                Does::Fill { src, len: n, .. } if meet((src, src + n), to) => 2,
+                Does::Placed { src, len: n, .. } if i != p && meet((src, src + n), to) => 3,
+                _ => continue,
+            };
+            if i < p {
+                ahead = true;
+                if only_behind {
+                    continue;
+                }
+            }
+            found = Some(kind);
+            break;
+        }
+        if found.is_some() {
+            break;
+        }
+    }
+    match found {
+        Some(kind) => {
+            READER[kind].fetch_add(1, Ordering::Relaxed);
+            true
+        }
+        None => {
+            if ahead {
+                READER[4].fetch_add(1, Ordering::Relaxed);
+            }
+            false
+        }
+    }
+}
+
+/// [`placed_read_on_cpu`] refusals since the last line by the step behind the copy that read its
+/// destination (a texture or expanded vertices, a buffer copy, a fill, another copy at its place),
+/// and submissions let through because every such step stood ahead of the copy.
+static READER: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// Whether [`placed_read_on_cpu`] looks only behind the copy (`VICTORY_PLACED_AHEAD=0`: everywhere).
+fn placed_ahead() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_AHEAD").is_none_or(|v| v != "0"))
 }
 
 /// Why [`plan`] refuses for [`place`].
@@ -1299,6 +1343,19 @@ pub(super) fn log(frames: f64) {
         let all: Vec<String> = refusals.iter().map(|(why, n)| format!("{:.2} {why}", f64::from(*n) / frames)).collect();
         tracing::info!("submissions refused for the card's steps, per frame: {}", all.join("; "));
     }
+    let r: [f64; 5] = std::array::from_fn(|i| READER[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    if r.iter().any(|&n| n > 0.0) {
+        tracing::info!(
+            "of those where a step reads what a copy at its place writes, per frame, the step behind it: {:.2} a texture or \
+             expanded vertices, {:.2} a buffer copy, {:.2} a fill, {:.2} another copy at its place; {:.2} submissions taken \
+             all the same, every such step ahead of the copy (VICTORY_PLACED_AHEAD=0: refused)",
+            r[0],
+            r[1],
+            r[2],
+            r[3],
+            r[4],
+        );
+    }
     let b: [f64; 5] = std::array::from_fn(|i| BEHIND[i].swap(0, Ordering::Relaxed) as f64 / frames);
     if b.iter().any(|&n| n > 0.0) {
         tracing::info!(
@@ -1689,6 +1746,20 @@ mod tests {
 
     /// A value written behind a flight, or a read-back, is in no host copy
     /// before it lands.
+    /// A step that reads a copy's destination counts against it only behind the copy: ahead of it,
+    /// title memory holds what the step should read.
+    #[test]
+    fn only_readers_behind_a_copy_at_its_place_refuse() {
+        let placed = Does::Placed { dst: 1000, src: 2000, len: 64 };
+        let fill = Does::Fill { src: 1000, len: 16, asked: false, to: true };
+        let written = [(2000, 2064)];
+        assert!(placed_ahead());
+        assert!(!placed_read_on_cpu(&[fill, placed], &written));
+        assert!(placed_read_on_cpu(&[placed, fill], &written));
+        // Nothing in the air writes either side: nothing to refuse.
+        assert!(!placed_read_on_cpu(&[placed, fill], &[(5000, 5100)]));
+    }
+
     #[test]
     fn what_no_host_copy_holds_is_refused() {
         let writers = [Writer { shadow: None, from: 100, to: 108, copy: false }];
