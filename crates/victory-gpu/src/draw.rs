@@ -4644,6 +4644,36 @@ impl State {
         }
     }
 
+    /// The views a shader picks by index from a table read where the title's heap has it
+    /// ([`TableGroup::indexed`]): brought up to date, as [`State::table_entry`] brings the ones it
+    /// names.
+    fn ready_picked(&self, list: &HostList, group: &TableGroup, compute: bool) {
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(group.slot)) else {
+            return;
+        };
+        for index in &group.indexed {
+            let constant = self.user_value(compute, index.constant_slot, RootType::Constants, index.constant_dword);
+            // The shader adds i32 byte offsets and shifts by 5.
+            let k = index.byte_offset.wrapping_add(constant << index.shift) / 32;
+            if group.entry(k).is_some() {
+                continue;
+            }
+            let handle = table + u64::from(k) * 32;
+            let Some(heap) = self.heap_of(handle) else { continue };
+            let (Some(host), Some(at)) = (heap.host(), heap.index(handle)) else { continue };
+            if let Some(view) = host.mirror(at, handle, true) {
+                if let Some(kind) = view_kind(&view) {
+                    readable(list, kind, &view);
+                }
+                if crate::descriptor::host::is_texture_view(&view) {
+                    host.texture_slot_tabled(at, true);
+                } else {
+                    host.slot_tabled(at);
+                }
+            }
+        }
+    }
+
     fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool) {
         let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
             return;
@@ -4756,7 +4786,7 @@ impl State {
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
         for group in &plan.groups {
             let slot = group.slot;
-            let rooted_indexed = group.rooted_cbv && !group.indexed.is_empty();
+            let rooted_indexed = group.rooted_cbv && !group.indexed.is_empty() && !picked_direct();
             let span = || match self.roots_ref(compute).get(usize::from(slot)) {
                 Some(&Root::Table(table)) => self.heap_of(table).is_some_and(|heap| {
                     heap.host()
@@ -4775,6 +4805,13 @@ impl State {
             };
             TABLE_PATHS[path].fetch_add(1, Ordering::Relaxed);
             let needs_snapshot = path != 0;
+            // Read where the title's heap has it, with views the shader picks by index: those
+            // brought up to date here, as a table made afresh brought them (it was one before
+            // its constant buffer became a root CBV).
+            if !needs_snapshot && group.rooted_cbv && !group.indexed.is_empty() {
+                PICKED_DIRECT.fetch_add(1, Ordering::Relaxed);
+                self.ready_picked(list, group, compute);
+            }
             if needs_snapshot {
                 fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
             }
@@ -6088,6 +6125,17 @@ fn table_cbv(list: &HostList, address: u64, size: u32) -> Option<u64> {
 /// constant buffer bound as a root CBV beside views picked by index; made afresh for slots
 /// past the host's heap.
 pub(crate) static TABLE_PATHS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Of the tables read where the title's heap has them, those with a root CBV beside views the
+/// shader picks by index, brought up to date at the draw ([`State::ready_picked`]).
+pub(crate) static PICKED_DIRECT: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a table with a constant buffer bound as a root CBV beside views the shader picks by
+/// index is read where the title's heap has it, those views brought up to date at the draw
+/// (`VICTORY_PICKED_DIRECT`, on unless `0`), or made afresh as before.
+fn picked_direct() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PICKED_DIRECT").is_none_or(|v| v != "0"))
+}
 
 /// 4 KiB of zeros in the list's upload memory: what a constant buffer the title left unset
 /// reads (a null view read zeros).

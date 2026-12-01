@@ -528,8 +528,9 @@ pub(crate) fn line(frames: f64) {
         u8::from(victory_shader::emit::table_root_cbvs())
     );
     let [direct, cbv, indexed, span] = [0, 1, 2, 3].map(|i| crate::draw::TABLE_PATHS[i].swap(0, Relaxed) as f64 / frames);
+    let picked = crate::draw::PICKED_DIRECT.swap(0, Relaxed) as f64 / frames;
     tracing::info!(
-        "draws' tables per frame: {direct:.0} read where the title's heap has them, made afresh {cbv:.0} for a constant buffer read from the heap, {indexed:.0} for views picked by index beside a root CBV, {span:.0} for slots past the host's heap"
+        "draws' tables per frame: {direct:.0} read where the title's heap has them ({picked:.0} of them with views picked by index beside a root CBV, brought up to date at the draw: VICTORY_PICKED_DIRECT), made afresh {cbv:.0} for a constant buffer read from the heap, {indexed:.0} for views picked by index beside a root CBV, {span:.0} for slots past the host's heap"
     );
 }
 
