@@ -58,7 +58,8 @@ impl Settings {
     /// From `VICTORY_RECORD`, `VICTORY_RECORD_AT` (seconds, or `f<frame>`),
     /// `VICTORY_RECORD_FRAMES` and `VICTORY_RECORD_ALWAYS=1`.
     pub fn from_env() -> Option<Settings> {
-        let folder = PathBuf::from(std::env::var_os("VICTORY_RECORD").filter(|v| !v.is_empty())?);
+        // `0` or `off`: no recorder (the launcher sets the folder for every diagnostics run).
+        let folder = PathBuf::from(std::env::var_os("VICTORY_RECORD").filter(|v| !v.is_empty() && v != "0" && v != "off")?);
         let at = parse_at(&std::env::var("VICTORY_RECORD_AT").unwrap_or_default());
         let frames = std::env::var("VICTORY_RECORD_FRAMES")
             .ok()
