@@ -27,7 +27,7 @@ const GLYPH: (u32, u32) = (5, 7);
 const CELL: (u32, u32) = (6, 9);
 /// Characters in a line, lines, and the box's rim in dots.
 const COLUMNS: u32 = 40;
-const LINES: u32 = 9;
+const LINES: u32 = 10;
 const RIM: u32 = 3;
 
 /// The texts are put into one of these in turn: the card reads the others,
@@ -36,7 +36,39 @@ const UPLOADS: usize = 4;
 
 fn asked() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_PANEL"))
+    *ON.get_or_init(|| cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_PANEL"))
+}
+
+/// The clock line (`VICTORY_CLOCK`, on unless `0`): the build, the time since the layer
+/// started and the frame, alone in the box's first line when the panel is hidden, so that a
+/// screenshot of a fault can be matched with the log (whose lines carry the same clock: the
+/// frame-rate line names the run's time and frame too).
+fn clock_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CLOCK").is_none_or(|v| v != "0"))
+}
+
+/// When the layer started, for [`clock_line`].
+pub(crate) fn started() -> Instant {
+    static AT: OnceLock<Instant> = OnceLock::new();
+    *AT.get_or_init(|| {
+        // This line's time is the clock's zero: the clock on the screen plus it is the log's time.
+        tracing::info!(build = option_env!("FOXYCAT_BUILD").unwrap_or("DEV"), "the clock on the screen counts from here (VICTORY_CLOCK)");
+        Instant::now()
+    })
+}
+
+/// The build, `hh:mm:ss` since the layer started and the frame.
+pub(crate) fn clock_line() -> String {
+    let s = started().elapsed().as_secs();
+    format!(
+        "FOXYCAT {}  {:02}:{:02}:{:02}  F {}",
+        option_env!("FOXYCAT_BUILD").unwrap_or("DEV"),
+        s / 3600,
+        s / 60 % 60,
+        s % 60,
+        crate::frame::current()
+    )
 }
 
 /// Whether it is shown now.
@@ -102,6 +134,7 @@ const fn glyph(c: u8) -> [u8; 7] {
         b'.' => [0, 0, 0, 0, 0, 0b01100, 0b01100],
         b'/' => [0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000],
         b'-' => [0, 0, 0, 0b11111, 0, 0, 0],
+        b':' => [0, 0b01100, 0b01100, 0, 0b01100, 0b01100, 0],
         b' ' => [0; 7],
         _ => [0b11111, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11111],
     }
@@ -175,6 +208,13 @@ struct Counters([u64; COUNTERS]);
 const COUNTERS: usize = 11;
 
 impl Counters {
+    /// (A release build has the clock line alone: no counters.)
+    #[cfg(not(feature = "diagnostics"))]
+    fn now() -> Counters {
+        Counters::default()
+    }
+
+    #[cfg(feature = "diagnostics")]
     fn now() -> Counters {
         use super::{CARD_CLOCK_US, COPY_BACK, PREPARING};
         use crate::copystat::{C, peek};
@@ -209,7 +249,10 @@ impl Counters {
 /// longest frame's, `cost` what this takes of a frame, in microseconds.
 fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, host: &Host) -> Vec<String> {
     let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+    #[cfg(feature = "diagnostics")]
     let (working, private) = crate::copystat::process_memory();
+    #[cfg(not(feature = "diagnostics"))]
+    let (working, private) = (0, 0);
     let [budget, used, _, shared] = host.video_memory().unwrap_or_default();
     let idle = (c[1] / 1e3).min(ms);
     vec![
@@ -298,6 +341,7 @@ pub(super) struct Panel {
 
 impl Panel {
     pub(super) fn new() -> Panel {
+        started();
         let now = Instant::now();
         Panel {
             since: now,
@@ -316,11 +360,20 @@ impl Panel {
     /// A frame was presented; `line`: the counters go back to 0 right behind
     /// this call. (Not shown it asks for the key's state and no more.)
     pub(super) fn frame(&mut self, line: bool) {
-        if pressed() {
+        // (F3 shows the numbers in a diagnostics build only: a release build counts none.)
+        if cfg!(feature = "diagnostics") && pressed() {
             shown().fetch_xor(true, Ordering::Relaxed);
         }
         if !shown().load(Ordering::Relaxed) {
             self.frames = 0;
+            if clock_on() {
+                // The clock alone, its seconds as they turn.
+                let line = clock_line();
+                if self.lines.len() != 1 || self.lines[0] != line {
+                    self.lines = vec![line];
+                    self.changed = true;
+                }
+            }
             return;
         }
         let now = Instant::now();
@@ -343,6 +396,9 @@ impl Panel {
         self.before = counters;
         let cost = self.cost.as_secs_f64() * 1e6 / frames;
         self.lines = text(&c, elapsed.as_secs_f64() * 1e3 / frames, self.worst, cost, host);
+        if clock_on() {
+            self.lines.insert(0, clock_line());
+        }
         self.changed = true;
         (self.since, self.frames, self.worst) = (now, 0, 0.0);
         self.cost = now.elapsed();
@@ -358,11 +414,13 @@ impl Panel {
         (width, height): (u32, u32),
         format: DXGI_FORMAT,
     ) {
-        if !shown().load(Ordering::Relaxed) || self.lines.is_empty() || self.failed {
+        let full = shown().load(Ordering::Relaxed);
+        if !(full || clock_on()) || self.lines.is_empty() || self.failed {
             return;
         }
         let began = Instant::now();
         // Not the title's: the frame recorder leaves it out.
+        #[cfg(feature = "diagnostics")]
         let _ours = crate::replay::record::unrecorded();
         let scale = scale(height);
         if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
@@ -414,7 +472,8 @@ impl Panel {
                 top: 0,
                 front: 0,
                 right: w.min(width),
-                bottom: h.min(height),
+                // The clock alone: its line and the rim around it.
+                bottom: if full { h } else { (CELL.1 + 2 * RIM) * scale }.min(height),
                 back: 1,
             };
             list.CopyTextureRegion(&to, 0, 0, 0, &from, Some(&part));
@@ -431,7 +490,7 @@ mod tests {
     /// alike.
     #[test]
     fn characters_differ() {
-        let used: Vec<u8> = (b'0'..=b'9').chain(b'A'..=b'Z').chain(*b"./- ").collect();
+        let used: Vec<u8> = (b'0'..=b'9').chain(b'A'..=b'Z').chain(*b"./-: ").collect();
         for (i, a) in used.iter().enumerate() {
             assert_ne!(glyph(*a), glyph(b'#'), "{} has a picture", *a as char);
             assert!(glyph(*a).iter().all(|row| row >> GLYPH.0 == 0));

@@ -4677,6 +4677,17 @@ fn late_line(frames: f64) {
     }
     card_steps::log(frames);
     memory_line();
+    {
+        // Every fifth line, over the frames since the last such line.
+        static FRAMES: std::sync::Mutex<(f64, u32)> = std::sync::Mutex::new((0.0, 0));
+        let mut f = FRAMES.lock().unwrap_or_else(|e| e.into_inner());
+        f.0 += frames;
+        f.1 += 1;
+        if f.1 >= 5 {
+            crate::texture::read_most_line(f.0);
+            *f = (0.0, 0);
+        }
+    }
     crate::port::log(frames);
     crate::picked::log(frames);
     #[cfg(feature = "diagnostics")]
@@ -4696,7 +4707,6 @@ pub(crate) mod awake;
 mod card_steps;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod indirects;
-#[cfg(feature = "diagnostics")]
 mod panel;
 mod place;
 mod send;
@@ -10866,7 +10876,6 @@ struct Presenter {
     /// resizes; and whether presents still ask for it (a refused one turns it off).
     tearing: bool,
     presents_tearing: bool,
-    #[cfg(feature = "diagnostics")]
     panel: panel::Panel,
 }
 
@@ -10910,14 +10919,15 @@ fn frame_times_line(intervals: &mut Vec<f32>) {
     let over = |ms: f32| intervals.iter().filter(|&&t| t > ms).count();
     tracing::info!(
         target: "victory_gpu::frame_times",
-        "frame times: {} frames, median {:.1} ms, p95 {:.1}, p99 {:.1}, longest {:.1}; {} over 50 ms, {} over 100 ms",
+        "frame times: {} frames, median {:.1} ms, p95 {:.1}, p99 {:.1}, longest {:.1}; {} over 50 ms, {} over 100 ms; on screen {}",
         intervals.len(),
         at(0.5),
         at(0.95),
         at(0.99),
         intervals[intervals.len() - 1],
         over(50.0),
-        over(100.0)
+        over(100.0),
+        panel::clock_line()
     );
     intervals.clear();
 }
@@ -11669,7 +11679,6 @@ impl Host {
             } else {
                 crate::popwatch::take(&self.device, list, texture)
             };
-            #[cfg(feature = "diagnostics")]
             p.panel.draw(self, copy, &back, (width, height), format);
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
@@ -11753,6 +11762,8 @@ impl Host {
             showing.next("the frame meter");
             #[cfg(feature = "diagnostics")]
             p.panel.frame(p.meter.line_due());
+            #[cfg(not(feature = "diagnostics"))]
+            p.panel.frame(false);
             p.meter.frame(p.hwnd);
             showing.end();
             #[cfg(feature = "diagnostics")]
@@ -11853,7 +11864,6 @@ impl Host {
                 composer: None,
                 tearing,
                 presents_tearing: tearing,
-                #[cfg(feature = "diagnostics")]
                 panel: panel::Panel::new(),
             })
         }

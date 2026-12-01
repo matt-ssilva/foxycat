@@ -735,6 +735,68 @@ fn once() -> bool {
 /// refresh that are not waiting or reading, to find which is worth moving to the card.
 pub(crate) static REFRESH_PARTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+thread_local! {
+    /// Whether the refresh running on this thread detiled (its texture's bytes had changed).
+    static DETILED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A texture's reads since the last [`read_most_line`]: bytes read, refreshes that read, of
+/// them those that found new bytes, and its shape (width, height, depth, levels, element
+/// bytes, block).
+#[derive(Default)]
+struct Reads {
+    bytes: u64,
+    reads: u32,
+    changed: u32,
+    shape: [u32; 6],
+}
+
+static READS: Mutex<Option<HashMap<usize, Reads>>> = Mutex::new(None);
+
+fn note_read(memory: usize, bytes: usize, changed: bool, shape: [u32; 6]) {
+    let mut all = READS.lock().unwrap_or_else(|e| e.into_inner());
+    let r = all.get_or_insert_with(HashMap::new).entry(memory).or_default();
+    r.bytes += bytes as u64;
+    r.reads += 1;
+    r.changed += u32::from(changed);
+    r.shape = shape;
+}
+
+/// For the frame-rate line, every few seconds: what texture refreshes read of title memory,
+/// how much of it had changed, and the textures that read the most, so that a refresh that
+/// reads whole textures for a few changed bytes can be told from one that reads what changed.
+pub(crate) fn read_most_line(frames: f64) {
+    let all = READS.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+    if all.is_empty() || frames <= 0.0 {
+        return;
+    }
+    let mb = |b: u64| b as f64 / (1 << 20) as f64 / frames;
+    let total: u64 = all.values().map(|r| r.bytes).sum();
+    let unchanged: u64 = all.values().map(|r| r.bytes / u64::from(r.reads.max(1)) * u64::from(r.reads - r.changed)).sum();
+    let mut most: Vec<(&usize, &Reads)> = all.iter().collect();
+    most.sort_unstable_by_key(|(_, r)| std::cmp::Reverse(r.bytes));
+    let top: Vec<String> = most
+        .iter()
+        .take(8)
+        .map(|(at, r)| {
+            let [w, h, d, mips, bytes, block] = r.shape;
+            format!(
+                "{at:#x} {w}x{h}x{d} {mips} levels {bytes} B/{block}x{block}: {:.2} MB/frame in {:.1} reads, {:.1} with new bytes",
+                mb(r.bytes),
+                f64::from(r.reads) / frames,
+                f64::from(r.changed) / frames
+            )
+        })
+        .collect();
+    tracing::info!(
+        "texture refreshes read per frame: {:.1} MB of title memory from {} textures, {:.1} MB of it in refreshes that found nothing new; most: {}",
+        mb(total),
+        all.len(),
+        mb(unchanged),
+        top.join("; ")
+    );
+}
+
 pub(crate) fn digest(bytes: &[u8]) -> Digest {
     let started = std::time::Instant::now();
     let d = digest_of(bytes);
@@ -1484,7 +1546,12 @@ impl Staging {
         use std::sync::atomic::Ordering::Relaxed;
         let started = std::time::Instant::now();
         let _texture = crate::timeline::span("a texture's refresh");
+        DETILED.with(|d| d.set(false));
         let read = self.refresh_now();
+        if read > 0 {
+            let d = &self.layout.desc;
+            note_read(self.memory as usize, read, DETILED.with(std::cell::Cell::get), [d.width, d.height, d.depth, d.mips, d.element_bytes, d.block]);
+        }
         let preparing = &crate::host::PREPARING;
         preparing[2].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
         preparing[3].fetch_add(read as u64, Relaxed);
@@ -1819,6 +1886,7 @@ impl Staging {
 
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
     fn detile(&self, tiled: &[u8]) {
+        DETILED.with(|d| d.set(true));
         let started = std::time::Instant::now();
         self.detile_into(tiled);
         REFRESH_PARTS[0].fetch_add(started.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);

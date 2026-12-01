@@ -463,12 +463,13 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
 /// walking the pages between them costs less than another kernel call (a
 /// call that resets written pages costs 30-70 microseconds whatever the
 /// range).
-const AHEAD_GAP: usize = (8 << 20) / PAGE;
+const AHEAD_GAP: usize = (32 << 20) / PAGE;
 
 /// [`AHEAD_GAP`], or `VICTORY_ASK_GAP_MB=<n>` (1 to 512): ranges of a submission this close are
-/// asked about in one kernel call. The askings were 10-15 ms a frame of the submitting thread
-/// on a Ryzen 5 3600X; wider gaps mean fewer calls, each walking more pages (the walk itself is
-/// in the journal, so nothing in the gaps is lost).
+/// asked about in one kernel call. 32 MiB since 2026-12-01 (8 before): on a Ryzen 5 3600X the
+/// askings of the submitting thread were about 15 ms a frame at 8, 13 at 32 and 20 at 64
+/// (fewer calls, each walking more pages; the walk itself is in the journal, so nothing in the
+/// gaps is lost).
 fn ahead_gap() -> usize {
     static GAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *GAP.get_or_init(|| {
