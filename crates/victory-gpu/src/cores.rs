@@ -2,9 +2,9 @@
 //! of cores. `cpu_sets` and `keep_on_fast_cores` are fxceless/victory-fork's
 //! (`framelog.rs`, commit 0b0074e0, GPL-3.0-or-later, as this).
 
-/// The system's processor sets of group 0: each one's id and its efficiency
-/// class (higher is faster).
-fn cpu_sets() -> Vec<(u32, u8)> {
+/// The system's processor sets of group 0: each one's id, its efficiency
+/// class (higher is faster) and the index of its last-level cache.
+fn cpu_sets() -> Vec<(u32, u8, u8)> {
     use windows_sys::Win32::System::SystemInformation::{GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut bytes = 0u32;
@@ -24,7 +24,7 @@ fn cpu_sets() -> Vec<(u32, u8)> {
         // SAFETY: the record's type is CpuSet (the only one there is).
         let set = unsafe { &info.Anonymous.CpuSet };
         if set.Group == 0 {
-            sets.push((set.Id, set.EfficiencyClass));
+            sets.push((set.Id, set.EfficiencyClass, set.LastLevelCacheIndex));
         }
         at += info.Size as usize;
     }
@@ -32,10 +32,41 @@ fn cpu_sets() -> Vec<(u32, u8)> {
 }
 
 /// The sets of the fastest class, if there are slower ones too.
-fn fast_of(sets: &[(u32, u8)]) -> Vec<u32> {
+fn fast_of(sets: &[(u32, u8, u8)]) -> Vec<u32> {
     let best = sets.iter().map(|c| c.1).max().unwrap_or(0);
     let fast: Vec<u32> = sets.iter().filter(|c| c.1 == best).map(|c| c.0).collect();
     if fast.len() == sets.len() { Vec::new() } else { fast }
+}
+
+/// The sets of one last-level cache, if there are several: the one with the
+/// most sets, the first of those if they tie. A Ryzen 5 3600X has two (three
+/// cores and 16 MB each); handing work between threads on the two goes
+/// through the fabric between them, several times slower than inside one.
+fn one_cache_of(sets: &[(u32, u8, u8)]) -> Vec<u32> {
+    let mut caches: Vec<u8> = sets.iter().map(|c| c.2).collect();
+    caches.sort_unstable();
+    caches.dedup();
+    if caches.len() < 2 {
+        return Vec::new();
+    }
+    let count = |cache: u8| sets.iter().filter(|c| c.2 == cache).count();
+    let most = caches.iter().map(|&c| count(c)).max().unwrap_or(0);
+    let Some(&cache) = caches.iter().find(|&&c| count(c) == most) else {
+        return Vec::new();
+    };
+    sets.iter().filter(|c| c.2 == cache).map(|c| c.0).collect()
+}
+
+/// `VICTORY_ONE_CACHE=1` (off by default): on a processor whose cores are all
+/// of one kind but share out among several last-level caches, the threads that
+/// [`stage`] names are kept on the cores of one of them ([`one_cache_of`]),
+/// so the thread that prepares submissions and the helpers it waits for hand
+/// work over inside one cache. Not measured yet. With six cores there are
+/// three in a cache: `VICTORY_FAST_CORES=1` keeps only the threads a frame
+/// waits for one by one there, and their helpers anywhere.
+fn one_cache() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_ONE_CACHE").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// `VICTORY_FAST_CORES`: 0: no thread asks; 1: the threads a frame waits for
@@ -93,10 +124,16 @@ fn ask(what: &str, from: u32) {
     if stage() < from {
         return;
     }
-    static FAST: std::sync::OnceLock<(Vec<u32>, usize)> = std::sync::OnceLock::new();
-    let (fast, of) = FAST.get_or_init(|| {
+    static FAST: std::sync::OnceLock<(Vec<u32>, usize, bool)> = std::sync::OnceLock::new();
+    let (fast, of, cache) = FAST.get_or_init(|| {
         let sets = cpu_sets();
-        (fast_of(&sets), sets.len())
+        let fast = fast_of(&sets);
+        if fast.is_empty() && one_cache() {
+            let one = one_cache_of(&sets);
+            tracing::info!(sets = sets.len(), kept = one.len(), "threads of ours kept on one last-level cache (VICTORY_ONE_CACHE=1)");
+            return (one, sets.len(), true);
+        }
+        (fast, sets.len(), false)
     });
     // All alike (or nothing known): nothing to ask for.
     if fast.is_empty() {
@@ -106,6 +143,8 @@ fn ask(what: &str, from: u32) {
     let ok = unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), fast.as_ptr(), fast.len() as u32) };
     if ok == 0 {
         tracing::warn!(what, error = %std::io::Error::last_os_error(), "the thread could not be kept on the fast cores");
+    } else if *cache {
+        tracing::info!(what, kept = fast.len(), of, "the thread is kept on one last-level cache (VICTORY_ONE_CACHE=1)");
     } else {
         tracing::info!(what, fast = fast.len(), of, "the thread is kept on the fast cores (VICTORY_FAST_CORES=0: not)");
     }
@@ -117,10 +156,21 @@ mod tests {
 
     #[test]
     fn the_fast_cores_are_those_of_the_best_class_if_there_is_a_worse_one() {
-        assert_eq!(fast_of(&[(256, 1), (257, 1), (258, 0)]), [256, 257]);
-        assert!(fast_of(&[(256, 0), (257, 0)]).is_empty());
+        assert_eq!(fast_of(&[(256, 1, 0), (257, 1, 0), (258, 0, 0)]), [256, 257]);
+        assert!(fast_of(&[(256, 0, 0), (257, 0, 0)]).is_empty());
         assert!(fast_of(&[]).is_empty());
         assert!(!cpu_sets().is_empty());
         std::thread::spawn(|| keep_on_fast_cores("test")).join().unwrap();
+    }
+
+    #[test]
+    fn one_cache_is_the_largest_of_several_and_none_with_one() {
+        // A 3600X: two caches of six sets each; the first is kept.
+        let sets: Vec<(u32, u8, u8)> = (0..12).map(|i| (256 + i, 0, (i / 6) as u8)).collect();
+        assert_eq!(one_cache_of(&sets), (256..262).collect::<Vec<u32>>());
+        // A larger second cache wins.
+        assert_eq!(one_cache_of(&[(1, 0, 0), (2, 0, 1), (3, 0, 1)]), [2, 3]);
+        assert!(one_cache_of(&[(1, 0, 0), (2, 0, 0)]).is_empty());
+        assert!(one_cache_of(&[]).is_empty());
     }
 }

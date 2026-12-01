@@ -983,7 +983,14 @@ impl Host {
         if by_source && placed_read_on_cpu(&does, written) {
             return Err(PLACED_READER);
         }
-        let chosen = plan(&does, stage(), placed_order() || by_source, &mut None)?;
+        let mut behind = None;
+        let chosen = match plan(&does, stage(), placed_order() || by_source, &mut behind) {
+            Err(why) if why == BEHIND_PLACED => {
+                note_behind_placed(&does, &steps, behind);
+                return Err(why);
+            }
+            chosen => chosen?,
+        };
         if chosen.is_empty() {
             return Ok(None);
         }
@@ -1247,6 +1254,30 @@ fn noted(ops: &[Op]) {
     }
 }
 
+/// Refusals for [`BEHIND_PLACED`] since the last line, by what stood in the copy's way: nothing taken
+/// behind it (`VICTORY_PLACED_ORDER=1` would take the submission as it is), a fill or a buffer copy
+/// in a later list (that switch cuts the submission behind the copy's list, when flights are in the
+/// air), and a fill or a buffer copy in the copy's own list (no cut helps; the submission waits).
+static BEHIND: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// Counts a [`BEHIND_PLACED`] refusal into [`BEHIND`]. `steps`: each of `does`' list and place in it.
+fn note_behind_placed(does: &[Does], steps: &[(usize, usize)], behind: Option<(usize, usize)>) {
+    let i = match behind {
+        None => 0,
+        Some((placed, reader)) => {
+            let same = steps.get(placed).zip(steps.get(reader)).is_some_and(|(p, r)| p.0 == r.0);
+            let fill = matches!(does.get(reader), Some(Does::Fill { .. }));
+            match (same, fill) {
+                (false, true) => 1,
+                (false, false) => 2,
+                (true, true) => 3,
+                (true, false) => 4,
+            }
+        }
+    };
+    BEHIND[i].fetch_add(1, Ordering::Relaxed);
+}
+
 /// Why submissions were refused since the last line, and how often (few a frame: a list is enough).
 static REFUSALS: std::sync::Mutex<Vec<(&'static str, u32)>> = std::sync::Mutex::new(Vec::new());
 
@@ -1267,6 +1298,19 @@ pub(super) fn log(frames: f64) {
     if !refusals.is_empty() {
         let all: Vec<String> = refusals.iter().map(|(why, n)| format!("{:.2} {why}", f64::from(*n) / frames)).collect();
         tracing::info!("submissions refused for the card's steps, per frame: {}", all.join("; "));
+    }
+    let b: [f64; 5] = std::array::from_fn(|i| BEHIND[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    if b.iter().any(|&n| n > 0.0) {
+        tracing::info!(
+            "of those for a copy at its place, per frame: {:.2} with nothing taken behind it (VICTORY_PLACED_ORDER=1 takes \
+             them), {:.2} with a fill and {:.2} with a buffer copy in a later list (that switch cuts there), {:.2} with a fill \
+             and {:.2} with a buffer copy in the copy's own list (no cut helps)",
+            b[0],
+            b[1],
+            b[2],
+            b[3],
+            b[4],
+        );
     }
     let d: Vec<f64> = DONE.iter().map(|d| d.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     tracing::info!(
