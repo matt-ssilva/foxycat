@@ -100,6 +100,8 @@ pub(crate) struct Staging {
     /// which the next refresh reads nothing ([`backoff`]).
     quiet: std::sync::atomic::AtomicU32,
     rest_until: std::sync::atomic::AtomicU64,
+    /// The frame it was made at: it does not rest before [`YOUNG_FRAMES`] after.
+    born: u64,
 }
 
 /// What a texture's staging buffer holds: the hash of the memory detiled
@@ -740,9 +742,9 @@ fn once() -> bool {
 pub(crate) static REFRESH_PARTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// Whether a texture that refreshes read again and again and found nothing new in rests some
-/// frames before the next read (`VICTORY_TEXTURE_BACKOFF`, on unless `0`): after one, two and
-/// three such reads in a row 1, 2 and 4 frames, back to none when a read finds new bytes; a
-/// refresh that must be exact reads at once. On a Ryzen 5 3600X 90 to 99 % of what texture
+/// frames before the next read (`VICTORY_TEXTURE_BACKOFF`, on unless `0`): after three, four and
+/// five such reads in a row 1, 2 and 4 frames, back to none when a read finds new bytes, and
+/// none in a texture's first [`YOUNG_FRAMES`]; a refresh that must be exact reads at once. On a Ryzen 5 3600X 90 to 99 % of what texture
 /// refreshes read of title memory, 14 to 41 MB a frame, was in reads that found nothing new
 /// (perf8's log, 2026-12-01): pages flagged written while the texture's bytes stayed the same.
 /// What it changes: a change that comes while a texture rests is seen up to 4 frames later.
@@ -750,6 +752,10 @@ fn backoff() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_BACKOFF").is_none_or(|v| v != "0"))
 }
+
+/// The frames after a texture is made in which it does not rest ([`backoff`]): what the title
+/// streams in is cleared and written over some frames.
+const YOUNG_FRAMES: u64 = 90;
 
 /// Refreshes skipped resting ([`backoff`]), and bytes read for nothing that set a rest.
 pub(crate) static BACKOFF: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
@@ -1586,10 +1592,16 @@ impl Staging {
                 self.quiet.store(0, Relaxed);
                 self.rest_until.store(0, Relaxed);
             } else {
-                // 1, 2, 4 frames of rest after one, two, three reads for nothing; at most 4.
-                let quiet = self.quiet.fetch_add(1, Relaxed).min(2);
-                self.rest_until.store(frame + (1u64 << quiet), Relaxed);
-                BACKOFF[1].fetch_add(read as u64, Relaxed);
+                // 1, 2, 4 frames of rest after three, four, five reads for nothing in a row; at
+                // most 4. None in a texture's first frames, nor after one or two such reads: one
+                // the title is filling (cleared, then written) is read for nothing once or twice
+                // before its bytes come, and a rest then showed what was there before, for up to
+                // 4 frames (black patches on the player's shirt as play began, perf9).
+                let quiet = self.quiet.fetch_add(1, Relaxed);
+                if quiet >= 2 && frame >= self.born + YOUNG_FRAMES {
+                    self.rest_until.store(frame + (1u64 << (quiet - 2).min(2)), Relaxed);
+                    BACKOFF[1].fetch_add(read as u64, Relaxed);
+                }
             }
         }
         let preparing = &crate::host::PREPARING;
@@ -2446,6 +2458,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         exact: std::sync::atomic::AtomicBool::new(BAKING.get()),
         quiet: std::sync::atomic::AtomicU32::new(0),
         rest_until: std::sync::atomic::AtomicU64::new(0),
+        born: crate::frame::current(),
     });
     map.insert(resource as usize, s.clone());
     Some(s)
