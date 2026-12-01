@@ -836,6 +836,25 @@ pub fn emit(
         }
     };
     let original = original.and_then(supported);
+    // A console wave64 compute program that fits no form above on a host of 32-lane waves is
+    // tried once more with its per-lane branches taken wave-wide ([`widen`]), as the console
+    // takes them, before its dispatches are dropped every frame (`VICTORY_WAVE_WIDE_LAST=0`:
+    // not; `VICTORY_WAVE_WIDE=0` turns widening off everywhere). The kernels widened by name
+    // above were found one by one this way; two more refused in every run on an RTX 3060 Ti
+    // (6b82bc7d22016cb5, 18d957e62926ed3e) are the reason for trying it on any.
+    let original = match original {
+        Err(ShaderError::Unsupported { what: "no wave32 lowering for this wave64 program", .. })
+            if native.stage == HwStage::Cs
+                && std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0")
+                && std::env::var_os("VICTORY_WAVE_WIDE_LAST").is_none_or(|v| v != "0") =>
+        {
+            match widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some(), false, true).and_then(supported) {
+                Ok(shader) => return Ok(shader),
+                Err(_) => original,
+            }
+        }
+        other => other,
+    };
     // Retry unsupported programs only. Threading can separate an unknown
     // register value from its apparent use on a mutually exclusive path.
     if !matches!(original, Err(ShaderError::Unsupported { .. })) {

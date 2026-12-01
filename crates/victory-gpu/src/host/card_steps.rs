@@ -705,11 +705,15 @@ fn does_and_fills(
     runs: &[&HostList],
     fills: bool,
 ) -> (Vec<Does>, Vec<(usize, usize)>, Vec<Option<FillTo>>) {
-    let mut does = Vec::new();
-    let mut dests = Vec::new();
+    // Sized for the steps of the submission's lists (thousands a frame: grown one push at a
+    // time they were reallocated over and over, a twentieth of the submitting thread's time
+    // with the reallocations around it, profile of 2026-12-01).
+    let all: usize = runs.iter().map(|l| l.deferred().copies.len()).sum();
+    let mut does = Vec::with_capacity(all);
+    let mut dests = Vec::with_capacity(if fills { all } else { 0 });
     // Which step each is. One list's lock at a time: a submission may
     // name a list twice.
-    let mut steps = Vec::new();
+    let mut steps = Vec::with_capacity(all);
     for list in runs {
         for (i, step) in list.deferred().copies.iter().enumerate() {
             does.push(match step {
