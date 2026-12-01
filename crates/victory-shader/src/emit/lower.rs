@@ -55,6 +55,8 @@ pub(crate) struct Lowered {
     pub root_cbvs: Vec<u8>,
     pub root_srvs: Vec<u8>,
     pub root_uavs: Vec<u8>,
+    /// Constant buffers read from tables, bound as root CBVs ([`super::HostShader::table_cbvs`]).
+    pub table_cbvs: Vec<(u8, u32)>,
     pub user_data: Vec<UserData>,
     pub samplers: Vec<[u32; 4]>,
     /// The wave size the shader requires of the host, if any.
@@ -2814,6 +2816,7 @@ impl<'a> Lower<'a> {
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
         let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
+        let table_cbvs = self.s.table_cbvs.iter().map(|r| (r.0, r.1)).collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
         Ok(Lowered {
@@ -2822,6 +2825,7 @@ impl<'a> Lower<'a> {
             root_cbvs,
             root_srvs,
             root_uavs,
+            table_cbvs,
             #[cfg(test)]
             nonuniform_handles: self.s.nonuniform_handles,
             #[cfg(test)]
@@ -7978,6 +7982,45 @@ impl<'a> Lower<'a> {
             .max_by_key(|u| u.table_offset_dwords)
     }
 
+    /// The table's root parameter and the dword in it of a constant buffer read from a table at
+    /// a place fixed in the code, if it is to be bound as a root CBV of the host's
+    /// ([`super::table_root_cbvs`]): the place is one the used-resource list names as a constant
+    /// buffer (the host finds the descriptor there), the load adds nothing computed to the
+    /// table's address, every lane reads the same one, and the root signature has room. A
+    /// stage's parameters stay within 31 dwords (62 for a compute program, alone in its root
+    /// signature), counting 4 dwords for each root view of the title's and 8 for ours.
+    fn table_root_cbv(&self, src: &Source, load: Site, first: u8) -> Option<(u8, u32)> {
+        if !super::table_root_cbvs() || self.x.res.waterfall.loads.contains(&load) {
+            return None;
+        }
+        let a = self.scalar.get(&load)?;
+        let rp = self.x.native.layout.get(a.param)?;
+        if rp.root != RootType::Table {
+            return None;
+        }
+        let li: &Inst = &self.x.p.blocks[load.0].insts[load.1];
+        let Fields::Smem { soffset, .. } = &li.fields else {
+            return None;
+        };
+        if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
+            return None;
+        }
+        let dword = (a.offset / 4) + u32::from(first);
+        let u = self.used_kind(src)?;
+        if u.kind != ResourceType::Cbv || u.table_offset_dwords != dword || u.root != RootType::Table {
+            return None;
+        }
+        if self.s.table_cbvs.iter().any(|r| r.0 == u.slot && r.1 == dword) {
+            return Some((u.slot, dword));
+        }
+        let layout = &self.x.native.layout;
+        let user = layout.iter().map(|p| u32::from(p.user_data) + p.sgprs.max(1)).max().unwrap_or(0).next_multiple_of(4);
+        let views = layout.iter().filter(|p| p.root == RootType::Descriptor).count() as u32;
+        let limit = if self.x.native.stage == HwStage::Cs { 62 } else { 31 };
+        let used = user + 4 * views + 8 + 2 * self.s.table_cbvs.len() as u32;
+        (used + 2 <= limit && self.s.table_cbvs.len() < 8).then_some((u.slot, dword))
+    }
+
     /// A handle for the descriptor `src` read at `site`.
     fn handle(
         &mut self,
@@ -7990,6 +8033,14 @@ impl<'a> Lower<'a> {
             Source::Loaded { load, first } => {
                 let key = (self.cur, *load, *first, sampler, props);
                 if let Some(&h) = self.handles.get(&key) {
+                    return Ok(h);
+                }
+                if props.0 == 13
+                    && !sampler
+                    && let Some((slot, dword)) = self.table_root_cbv(src, *load, *first)
+                {
+                    let h = self.s.table_cbv_handle(slot, dword);
+                    self.handles.insert(key, h);
                     return Ok(h);
                 }
                 let index = self.heap_index(*load, *first, sampler)?;

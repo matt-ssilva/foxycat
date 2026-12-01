@@ -34,7 +34,12 @@ pub(crate) struct TablePlan {
 
 struct TableGroup {
     slot: u8,
+    /// Holds a constant buffer the shader reads from the heap (not one bound as a root CBV of
+    /// ours, `victory_shader::emit::table_root_cbvs`): the table is made afresh for the draw.
     has_cbv: bool,
+    /// Holds a constant buffer bound as a root CBV of ours: with views the shader picks by
+    /// index it is still made afresh, as it was before (those are brought up to date there).
+    rooted_cbv: bool,
     has_uav: bool,
     max_dword: u32,
     entries: Vec<UsedResource>,
@@ -44,7 +49,8 @@ struct TableGroup {
 }
 
 impl TablePlan {
-    pub(crate) fn new(used: &[UsedResource], indexed: &[RootIndexedView]) -> Self {
+    pub(crate) fn new(used: &[UsedResource], indexed: &[RootIndexedView], root_cbvs: &[(u8, u32)]) -> Self {
+        let rooted = |u: &UsedResource| u.kind == ResourceType::Cbv && root_cbvs.contains(&(u.slot, u.table_offset_dwords));
         let mut slots: Vec<_> = used
             .iter()
             .filter(|u| u.root == RootType::Table)
@@ -57,6 +63,7 @@ impl TablePlan {
             .map(|&slot| TableGroup {
                 slot,
                 has_cbv: false,
+                rooted_cbv: false,
                 has_uav: false,
                 max_dword: 0,
                 entries: Vec::new(),
@@ -70,6 +77,11 @@ impl TablePlan {
                 .binary_search(&u.slot)
                 .expect("table slot collected from these declarations");
             let group = &mut groups[i];
+            // A constant buffer bound as a root CBV of ours: nothing of the table's for it.
+            if rooted(&u) {
+                group.rooted_cbv = true;
+                continue;
+            }
             group.has_cbv |= u.kind == ResourceType::Cbv;
             group.has_uav |= u.kind == ResourceType::Uav;
             group.max_dword = group.max_dword.max(u.table_offset_dwords);
@@ -2114,7 +2126,7 @@ impl State {
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
                 crate::picked::runs_in(list);
             }
-            let made = self.tables(list, &t.tables, compute);
+            let made = self.tables(list, &t.tables, compute, &stage.table_cbvs, stage.table_cbvs_in_table);
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
@@ -4670,12 +4682,82 @@ impl State {
         list: &HostList,
         plan: &TablePlan,
         compute: bool,
+        root_cbvs: &[(u8, u32, u32)],
+        in_table: bool,
     ) -> Few<(u8, u32), 16> {
+        // The constant buffers of tables bound as root CBVs of ours
+        // (`victory_shader::emit::table_root_cbvs`): the title's descriptor names them where
+        // the table is, as a table made afresh would have shown it. With no room for them in
+        // the root signature, in a table of ours of descriptors made for the draw.
+        let mut ours = None;
+        if in_table && let Some(&(_, _, param)) = root_cbvs.first() {
+            let heap = match self.heaps[0] {
+                0 => None,
+                h => Some(crate::descriptor::heap(h as This)),
+            };
+            let n = root_cbvs.len() as u32;
+            let first = heap.and_then(|h| Some((h, h.host()?))).and_then(|(heap, host)| {
+                let first = host.dynamic(n).or_else(|| {
+                    crate::host::settle_for_fence();
+                    host.dynamic(n)
+                })?;
+                self.dynamic.push((std::ptr::from_ref(heap) as usize, host.id(), first, n));
+                Some((host, first))
+            });
+            let Some((host, first)) = first else {
+                let mut made = Few::default();
+                made.push((root_cbvs[0].0, u32::MAX));
+                return made;
+            };
+            ours = Some((host, first));
+            let handle = host.gpu_handle(first);
+            // SAFETY: an open list; the slots are the list's until its submission has run.
+            unsafe {
+                if compute {
+                    list.list.SetComputeRootDescriptorTable(param, handle);
+                } else {
+                    list.list.SetGraphicsRootDescriptorTable(param, handle);
+                }
+            }
+        }
+        for (n, &(slot, dword, param)) in root_cbvs.iter().enumerate() {
+            let found = match self.roots_ref(compute).get(usize::from(slot)) {
+                Some(&Root::Table(table)) => match crate::descriptor::view(table + u64::from(dword) * 4) {
+                    Some(View::Constant(address, size)) => table_cbv(list, address, size).map(|gpu| (gpu, size)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let found = found.or_else(|| {
+                TABLE_CBVS_EMPTY.fetch_add(1, Ordering::Relaxed);
+                zero_cbv(list).map(|gpu| (gpu, 4096))
+            });
+            let Some((gpu, size)) = found else {
+                // No upload memory: the draw must not read what a root CBV left unset holds.
+                let mut made = Few::default();
+                made.push((slot, u32::MAX));
+                return made;
+            };
+            TABLE_CBVS_BOUND.fetch_add(1, Ordering::Relaxed);
+            if let Some((host, first)) = ours {
+                host.cbv_at(first + n as u32, gpu, size);
+                continue;
+            }
+            // SAFETY: an open list; the memory lives until the list is reset.
+            unsafe {
+                if compute {
+                    list.list.SetComputeRootConstantBufferView(param, gpu);
+                } else {
+                    list.list.SetGraphicsRootConstantBufferView(param, gpu);
+                }
+            }
+        }
         let mut fresh = [0u64; 4];
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
         for group in &plan.groups {
             let slot = group.slot;
             let needs_snapshot = group.has_cbv
+                || group.rooted_cbv && !group.indexed.is_empty()
                 || match self.roots_ref(compute).get(usize::from(slot)) {
                     Some(&Root::Table(table)) => self.heap_of(table).is_some_and(|heap| {
                         heap.host()
@@ -4697,6 +4779,10 @@ impl State {
         for group in &plan.groups {
             let slot = group.slot;
             if !selected_slot(&fresh, slot) {
+                continue;
+            }
+            // Nothing read from the heap: its constant buffers are root CBVs of ours.
+            if group.entries.is_empty() && group.indexed.is_empty() {
                 continue;
             }
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
@@ -5970,6 +6056,35 @@ impl RecordHash {
         let first = fold(self.0 ^ words ^ 0x2d35_8dcc_aa6c_78a5, 0x8bb8_4b93_962e_acc9 ^ u64::from(c));
         self.0 = fold(first ^ 0x4b33_a62e_d433_d4a3, 0x4d5a_2da5_1de1_aa47 ^ self.0.rotate_left(23)) ^ first;
     }
+}
+
+/// Constant buffers of tables bound as root CBVs of ours since the last line of the log, and of
+/// them the ones whose table slot held no constant buffer (bound to zeros).
+pub(crate) static TABLE_CBVS_BOUND: AtomicU64 = AtomicU64::new(0);
+pub(crate) static TABLE_CBVS_EMPTY: AtomicU64 = AtomicU64::new(0);
+
+/// The host address a root CBV reads `size` bytes of title memory at `address` through, as of
+/// the list's submission: the buffer's host copy where it lies on 256 bytes (brought up to date
+/// at submission, as a root view's is), else a copy into the list's upload memory.
+fn table_cbv(list: &HostList, address: u64, size: u32) -> Option<u64> {
+    let len = u64::from(size.max(16));
+    if let Some(shadow) = crate::shadow::find(address, len) {
+        let gpu = shadow.gpu(address);
+        if gpu % 256 == 0 {
+            shadow.refresh(list, address, len);
+            return Some(gpu);
+        }
+    }
+    list.fill_scratch(address as *const u8, len)
+}
+
+/// 4 KiB of zeros in the list's upload memory: what a constant buffer the title left unset
+/// reads (a null view read zeros).
+fn zero_cbv(list: &HostList) -> Option<u64> {
+    let (gpu, data) = list.scratch(4096)?;
+    // SAFETY: upload memory of the list's, 4096 bytes from `data`.
+    unsafe { std::ptr::write_bytes(data, 0, 4096) };
+    Some(gpu)
 }
 
 fn readable(list: &HostList, kind: ResourceType, view: &View) {

@@ -521,6 +521,12 @@ pub(crate) fn line(frames: f64) {
         in_order()
     );
     tracing::info!("{}", crate::descriptor::host::list_views_line(frames));
+    let bound = crate::draw::TABLE_CBVS_BOUND.swap(0, Relaxed) as f64 / frames;
+    let empty = crate::draw::TABLE_CBVS_EMPTY.swap(0, Relaxed) as f64 / frames;
+    tracing::info!(
+        "constant buffers of tables bound as root CBVs per frame: {bound:.0}, {empty:.1} of them with no constant buffer in their slot (VICTORY_TABLE_ROOT_CBVS={})",
+        u8::from(victory_shader::emit::table_root_cbvs())
+    );
 }
 
 #[inline]

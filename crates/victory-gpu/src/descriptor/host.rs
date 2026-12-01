@@ -4290,6 +4290,17 @@ impl HostHeap {
         }
     }
 
+    /// Makes slot `index` (a dynamic one) a constant buffer view of `size` bytes at host address
+    /// `gpu` (on 256 bytes), memory the list that uses the slot holds: a table of ours of the
+    /// constant buffers of the title's tables (`crate::draw::State::tables`).
+    pub(crate) fn cbv_at(&self, index: u32, gpu: u64, size: u32) {
+        let Some(host) = host() else { return };
+        let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC { BufferLocation: gpu, SizeInBytes: constant_bytes(size) };
+        // SAFETY: a slot of our heap; the memory is the caller's.
+        unsafe { host.device.CreateConstantBufferView(Some(&desc), self.at(index)) };
+        self.put(index);
+    }
+
     /// As [`HostHeap::constant_at`], deferring any replaced COM resource
     /// retirement into `batch`.
     pub(crate) fn constant_at_into(

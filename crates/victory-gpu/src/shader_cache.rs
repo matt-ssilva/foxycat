@@ -85,6 +85,8 @@ fn build() -> [u8; 32] {
             // the other way.
             "VICTORY_LOOPS_WAVE",
             "VICTORY_LDS_FIRST_INIT",
+            // Constant buffers of tables bound as root CBVs, or read from the heap.
+            "VICTORY_TABLE_ROOT_CBVS",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
@@ -291,6 +293,14 @@ fn encode(s: &HostShader) -> Vec<u8> {
             word(&mut out, value);
         }
     }
+    // (Last, and only when there are some: what was cached before reads the same.)
+    if !s.table_cbvs.is_empty() {
+        word(&mut out, s.table_cbvs.len() as u32);
+        for &(slot, dword) in &s.table_cbvs {
+            word(&mut out, u32::from(slot));
+            word(&mut out, dword);
+        }
+    }
     out
 }
 
@@ -359,6 +369,13 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
             shift: u8::try_from(r.word()?).ok().filter(|&s| s < 32)?,
         });
     }
+    let mut table_cbvs = Vec::new();
+    if !r.0.is_empty() {
+        let n = r.word()? as usize;
+        for _ in 0..n.min(64) {
+            table_cbvs.push((u8::try_from(r.word()?).ok()?, r.word()?));
+        }
+    }
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -369,6 +386,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         root_srvs,
         root_uavs,
         root_indexed_views,
+        table_cbvs,
     })
 }
 
@@ -403,6 +421,7 @@ mod tests {
                 byte_offset: 32,
                 shift: 5,
             }],
+            table_cbvs: vec![(3, 16)],
         }
     }
 

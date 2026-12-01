@@ -123,7 +123,7 @@ pub use sampler::StaticSampler;
 pub use lower::{host_settings, set_host_max_wave, set_host_nvidia, set_host_rdna};
 pub use rect::rect_list_gs;
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
+    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, TABLE_CBV_SPACE, SLOT_MEMORY, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
@@ -187,6 +187,17 @@ thread_local! {
 /// those pixels at the glass's (or the world's beyond it) distance. Off by
 /// default. Part of the translation: the shader cache keys on it
 /// (`victory-gpu`'s does, while it is on).
+/// Whether constant buffers a program reads from a descriptor table at a fixed place are bound
+/// as root CBVs of the host's (`VICTORY_TABLE_ROOT_CBVS`, on unless `0`), not read from the view
+/// heap: the host then needs no table made afresh for each draw to hold them (a constant buffer
+/// must be 256-byte aligned on the host, 16 on the console), and the table's other descriptors
+/// are read where the title's heap has them. Part of the translation: the shader cache keys on
+/// it.
+pub fn table_root_cbvs() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TABLE_ROOT_CBVS").is_none_or(|v| v != "0"))
+}
+
 pub fn early_depth() -> bool {
     #[cfg(test)]
     if let Some(on) = EARLY_DEPTH_FOR_TESTS.with(std::cell::Cell::get) {
@@ -480,6 +491,11 @@ pub struct HostShader {
     pub root_uavs: Vec<u8>,
     /// Heap descriptors that can be selected from root state at bind time.
     pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
+    /// Constant buffers the program reads from a descriptor table at a fixed place, bound as
+    /// root CBVs of the host's instead (`b<n>` in [`TABLE_CBV_SPACE`] for the n-th): the table's
+    /// root parameter and the dword of the table the descriptor is at
+    /// ([`table_root_cbvs`]).
+    pub table_cbvs: Vec<(u8, u32)>,
 }
 
 impl HostShader {
@@ -1187,6 +1203,7 @@ fn emit_program_plain(
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
+        table_cbvs: l.table_cbvs,
     };
     Ok((shader, wave_size))
 }
@@ -2086,6 +2103,7 @@ mod tests {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
+            table_cbvs: Vec::new(),
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -2098,6 +2116,7 @@ mod tests {
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
                 root_indexed_views: Vec::new(),
+                table_cbvs: Vec::new(),
             })
         };
         let ps = file("VICTORY_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
@@ -2707,6 +2726,7 @@ mod tests {
             root_srvs: l.root_srvs,
             root_uavs: l.root_uavs,
             root_indexed_views: Vec::new(),
+            table_cbvs: Vec::new(),
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
         // Twelve dwords: the loads below run across the view's end.
@@ -2860,6 +2880,7 @@ mod tests {
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
+                table_cbvs: Vec::new(),
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let inputs: Vec<u32> = [
@@ -3276,6 +3297,7 @@ mod barycentric_tests {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
+            table_cbvs: Vec::new(),
         };
         validate(&vs);
         // One triangle covers an 8x8 target, with attribute values 2, 6, 10.

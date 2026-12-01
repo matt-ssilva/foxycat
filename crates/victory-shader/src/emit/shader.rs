@@ -12,6 +12,10 @@ pub const SAMPLER_SPACE: u32 = 0;
 /// Where root CBVs and SRVs are bound: `b<root parameter index>` and
 /// `t<root parameter index>` in this space.
 pub const ROOT_CBV_SPACE: u32 = 1;
+/// Where constant buffers the console reads from a descriptor table at a fixed place are bound
+/// as root CBVs of the host's (`VICTORY_TABLE_ROOT_CBVS`): `b<n>` in this space, the n-th of
+/// [`Shader::table_cbvs`].
+pub const TABLE_CBV_SPACE: u32 = 2;
 
 /// The root SRV `t<SLOT_STRIDES>` in [`ROOT_CBV_SPACE`] of a shader that
 /// reads buffers through descriptors it picks from the view heap at an
@@ -224,6 +228,10 @@ pub(crate) struct Shader {
     pub root_srvs: Vec<(u8, V)>,
     /// Root UAVs (raw buffers) read or written, likewise.
     pub root_uavs: Vec<(u8, V)>,
+    /// Constant buffers read from a descriptor table at a fixed place, bound as root CBVs
+    /// instead ([`TABLE_CBV_SPACE`]): the table's root parameter, the dword of the table the
+    /// descriptor is at, and the handle.
+    pub table_cbvs: Vec<(u8, u32, V)>,
     pub flags: u64,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
@@ -283,6 +291,7 @@ impl Shader {
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
+            table_cbvs: Vec::new(),
             flags: 0,
             nonuniform_handles: 0,
             threads: None,
@@ -373,6 +382,31 @@ impl Shader {
         );
         let h = self.annotate(block, h, 13, 65536);
         self.root_cbvs.push((slot, h));
+        h
+    }
+
+    /// The handle of the constant buffer at dword `dword` of the table of root parameter
+    /// `slot`, bound as a root CBV of the host's (`b<n>` in [`TABLE_CBV_SPACE`]), made in the
+    /// entry block.
+    pub fn table_cbv_handle(&mut self, slot: u8, dword: u32) -> V {
+        if let Some(&(_, _, h)) = self.table_cbvs.iter().find(|r| r.0 == slot && r.1 == dword) {
+            return h;
+        }
+        let r = self.m.i32(self.table_cbvs.len() as u32);
+        let bind = [r, r, self.m.i32(TABLE_CBV_SPACE), self.m.i8(2)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(
+            block,
+            "createHandleFromBinding",
+            Attr::ReadNone,
+            self.t.handle,
+            217,
+            &[bind, r, f],
+        );
+        let h = self.annotate(block, h, 13, 65536);
+        self.table_cbvs.push((slot, dword, h));
         h
     }
 
@@ -593,6 +627,7 @@ impl Shader {
         if self.user_data > 0
             || self.samplers > 0
             || !self.root_cbvs.is_empty()
+            || !self.table_cbvs.is_empty()
             || !self.root_srvs.is_empty()
             || !self.root_uavs.is_empty()
         {
@@ -642,6 +677,25 @@ impl Shader {
                     kind: 2,
                     space: ROOT_CBV_SPACE,
                     register: u32::from(slot),
+                    dxil_kind: 13,
+                });
+            }
+            for n in 0..self.table_cbvs.len() as u32 {
+                let ops = vec![
+                    Some(i32c(&mut self, cbv_list.len() as u32)),
+                    Some(self.m.md_value(u)),
+                    Some(empty),
+                    Some(i32c(&mut self, TABLE_CBV_SPACE)),
+                    Some(i32c(&mut self, n)),
+                    Some(i32c(&mut self, 1)),
+                    Some(i32c(&mut self, 65536)),
+                    None,
+                ];
+                cbv_list.push(Some(self.m.md_node(ops)));
+                bindings.push(Binding {
+                    kind: 2,
+                    space: TABLE_CBV_SPACE,
+                    register: n,
                     dxil_kind: 13,
                 });
             }

@@ -366,6 +366,13 @@ pub(crate) struct Stage {
     /// Root UAVs: one-view tables like the SRVs (or root descriptors with
     /// `VICTORY_ROOT_SRV_DIRECT=1`).
     pub(crate) root_uavs: Vec<(u8, u32)>,
+    /// Constant buffers of the title's tables bound as root CBVs of ours
+    /// (`victory_shader::emit::table_root_cbvs`): (the table's root parameter, the dword of the
+    /// table the descriptor is at, our root parameter).
+    pub(crate) table_cbvs: Vec<(u8, u32, u32)>,
+    /// Those are in one table of ours, of descriptors made for the draw (no room in the root
+    /// signature for them as root CBVs): their root parameter is that table's.
+    pub(crate) table_cbvs_in_table: bool,
 }
 
 impl Stage {
@@ -482,6 +489,8 @@ impl HostPipeline {
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
+                table_cbvs: Vec::new(),
+                table_cbvs_in_table: false,
             };
             let dwords = t.user_data_dwords();
             if dwords > 0 {
@@ -592,6 +601,69 @@ impl HostPipeline {
                 });
             }
             bound.push(stage);
+        }
+        // The constant buffers of the title's tables bound as root CBVs of ours
+        // (`victory_shader::emit::table_root_cbvs`): two dwords each while the root signature
+        // has room for them all (64 dwords), else each stage's in one table of its own, of
+        // descriptors made for the draw.
+        let dwords: u32 = params
+            .iter()
+            .map(|p| match p.ParameterType {
+                // SAFETY: the union member the type names.
+                D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => unsafe { p.Anonymous.Constants.Num32BitValues },
+                D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => 1,
+                _ => 2,
+            })
+            .sum();
+        let wanted: u32 = bound.iter().map(|b| 2 * b.translated().host.table_cbvs.len() as u32).sum();
+        let as_tables = dwords + wanted > 64;
+        for (stage, &(_, visibility)) in bound.iter_mut().zip(&stages) {
+            let cbvs = stage.translated().host.table_cbvs.clone();
+            if cbvs.is_empty() {
+                continue;
+            }
+            if as_tables {
+                ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+                    RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_CBV,
+                    NumDescriptors: cbvs.len() as u32,
+                    BaseShaderRegister: 0,
+                    RegisterSpace: victory_shader::emit::TABLE_CBV_SPACE,
+                    Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+                    OffsetInDescriptorsFromTableStart: 0,
+                }));
+                let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
+                let param = params.len() as u32;
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 { NumDescriptorRanges: 1, pDescriptorRanges: range },
+                    },
+                    ShaderVisibility: visibility,
+                });
+                stage.table_cbvs = cbvs.iter().map(|&(slot, dword)| (slot, dword, param)).collect();
+                stage.table_cbvs_in_table = true;
+                continue;
+            }
+            for (n, &(slot, dword)) in cbvs.iter().enumerate() {
+                stage.table_cbvs.push((slot, dword, params.len() as u32));
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                            ShaderRegister: n as u32,
+                            RegisterSpace: victory_shader::emit::TABLE_CBV_SPACE,
+                            Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                        },
+                    },
+                    ShaderVisibility: visibility,
+                });
+            }
+        }
+        if as_tables {
+            static ONCE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if ONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                tracing::info!(dwords, wanted, ?shaders, "constant buffers of tables in tables of ours: no room for them as root CBVs");
+            }
         }
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
