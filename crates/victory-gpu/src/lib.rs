@@ -125,6 +125,11 @@ pub fn frame_phase() -> u32 {
 pub fn frames_begun() -> u64 {
     frame::current()
 }
+
+/// Frames since the world began (`frame::world_frame`), once it has.
+pub fn world_frame() -> Option<u64> {
+    frame::world_frame()
+}
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]

@@ -24,6 +24,7 @@ use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
 mod hid;
+mod replay;
 
 /// The documented errors.
 pub const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
@@ -623,6 +624,8 @@ impl Hub {
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             (pads, source.keys(), source.mouse(&c))
         };
+        // Recorded as it goes, or a recording's in its place (`replay`).
+        let replay::Snapshot { pads, keys, mouse } = replay::through(replay::Snapshot { pads, keys, mouse });
         let events = self.state().poll(&self.devices, self.one_pad, pads, keys, &mouse, &c);
         self.deliver(events);
     }

@@ -129,6 +129,41 @@ pub(crate) extern "system" fn schedule(
     S_OK
 }
 
+/// The frame the world began at: the first of [`WORLD_RUN`] frames in a row with at least
+/// [`WORLD_DRAWS`] draws each (0: not yet). Loading screens and menus draw far fewer. Input
+/// recorded and played back by the gameinput module counts its frames from here, so the
+/// same route plays the same whatever the loading took.
+static WORLD_AT: AtomicU64 = AtomicU64::new(0);
+const WORLD_DRAWS: u64 = 2000;
+const WORLD_RUN: u64 = 30;
+
+/// Frames since the world began ([`WORLD_AT`]), once it has.
+pub fn world_frame() -> Option<u64> {
+    let at = WORLD_AT.load(Ordering::Relaxed);
+    (at != 0).then(|| current().saturating_sub(at))
+}
+
+/// At each frame begun: whether the world has begun ([`WORLD_AT`]).
+fn note_world(frame: u64) {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static RUN: AtomicU64 = AtomicU64::new(0);
+    if WORLD_AT.load(Ordering::Relaxed) != 0 {
+        return;
+    }
+    let total = crate::list::draws_total();
+    let drawn = total - LAST.swap(total, Ordering::Relaxed);
+    let run = if drawn >= WORLD_DRAWS {
+        RUN.fetch_add(1, Ordering::Relaxed) + 1
+    } else {
+        RUN.store(0, Ordering::Relaxed);
+        0
+    };
+    if run >= WORLD_RUN {
+        WORLD_AT.store(frame - WORLD_RUN + 1, Ordering::Relaxed);
+        tracing::info!(frame = frame - WORLD_RUN + 1, "the world began (frames of {WORLD_DRAWS} draws or more in a row)");
+    }
+}
+
 /// Frames begun so far (frame waits that ended).
 pub(crate) fn current() -> u64 {
     FRAME.load(Ordering::Relaxed)
@@ -224,6 +259,7 @@ pub(crate) extern "system" fn wait(
     if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
         // Tokens count frames (consecutive), not ticks.
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
+        note_world(frame);
         pace::begun();
         // Frame generation's latency markers: the simulation begins.
         #[cfg(windows)]
