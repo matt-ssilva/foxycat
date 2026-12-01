@@ -527,6 +527,10 @@ pub(crate) fn line(frames: f64) {
         "constant buffers of tables bound as root CBVs per frame: {bound:.0}, {empty:.1} of them with no constant buffer in their slot (VICTORY_TABLE_ROOT_CBVS={})",
         u8::from(victory_shader::emit::table_root_cbvs())
     );
+    let [direct, cbv, indexed, span] = [0, 1, 2, 3].map(|i| crate::draw::TABLE_PATHS[i].swap(0, Relaxed) as f64 / frames);
+    tracing::info!(
+        "draws' tables per frame: {direct:.0} read where the title's heap has them, made afresh {cbv:.0} for a constant buffer read from the heap, {indexed:.0} for views picked by index beside a root CBV, {span:.0} for slots past the host's heap"
+    );
 }
 
 #[inline]

@@ -4756,15 +4756,25 @@ impl State {
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
         for group in &plan.groups {
             let slot = group.slot;
-            let needs_snapshot = group.has_cbv
-                || group.rooted_cbv && !group.indexed.is_empty()
-                || match self.roots_ref(compute).get(usize::from(slot)) {
-                    Some(&Root::Table(table)) => self.heap_of(table).is_some_and(|heap| {
-                        heap.host()
-                            .is_some_and(|host| group.needs_snapshot(heap, host.count(), table))
-                    }),
-                    _ => false,
-                };
+            let rooted_indexed = group.rooted_cbv && !group.indexed.is_empty();
+            let span = || match self.roots_ref(compute).get(usize::from(slot)) {
+                Some(&Root::Table(table)) => self.heap_of(table).is_some_and(|heap| {
+                    heap.host()
+                        .is_some_and(|host| group.needs_snapshot(heap, host.count(), table))
+                }),
+                _ => false,
+            };
+            let path = if group.has_cbv {
+                1
+            } else if rooted_indexed {
+                2
+            } else if span() {
+                3
+            } else {
+                0
+            };
+            TABLE_PATHS[path].fetch_add(1, Ordering::Relaxed);
+            let needs_snapshot = path != 0;
             if needs_snapshot {
                 fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
             }
@@ -6064,19 +6074,20 @@ pub(crate) static TABLE_CBVS_BOUND: AtomicU64 = AtomicU64::new(0);
 pub(crate) static TABLE_CBVS_EMPTY: AtomicU64 = AtomicU64::new(0);
 
 /// The host address a root CBV reads `size` bytes of title memory at `address` through, as of
-/// the list's submission: the buffer's host copy where it lies on 256 bytes (brought up to date
-/// at submission, as a root view's is), else a copy into the list's upload memory.
+/// the list's submission: a copy into the list's upload memory, as a table made afresh had
+/// (one for every ask until the list next writes title memory). Not the buffer's host copy,
+/// even on 256 bytes: the title's ring of constants lies in a buffer its skinning passes write
+/// on the card, and bringing that copy up to date at submission waited for the flights writing
+/// it (perf12: 14 to 19 ms a frame of the submitting thread's, 330 refreshes one at a time).
 fn table_cbv(list: &HostList, address: u64, size: u32) -> Option<u64> {
-    let len = u64::from(size.max(16));
-    if let Some(shadow) = crate::shadow::find(address, len) {
-        let gpu = shadow.gpu(address);
-        if gpu % 256 == 0 {
-            shadow.refresh(list, address, len);
-            return Some(gpu);
-        }
-    }
-    list.fill_scratch(address as *const u8, len)
+    list.fill_scratch(address as *const u8, u64::from(size.max(16)))
 }
+
+/// Since the last line of the log, the tables of draws gone through: read where the title's
+/// heap has them; made afresh for a constant buffer read from the heap; made afresh with a
+/// constant buffer bound as a root CBV beside views picked by index; made afresh for slots
+/// past the host's heap.
+pub(crate) static TABLE_PATHS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// 4 KiB of zeros in the list's upload memory: what a constant buffer the title left unset
 /// reads (a null view read zeros).
