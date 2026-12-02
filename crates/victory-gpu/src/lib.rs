@@ -17,6 +17,8 @@
 
 #[cfg(windows)]
 mod ahead;
+#[cfg(windows)]
+mod barrier_count;
 mod ambient;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;

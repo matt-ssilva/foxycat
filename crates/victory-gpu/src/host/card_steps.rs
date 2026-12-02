@@ -2,6 +2,9 @@
 //! still write, done on the card in the flights' order instead of on the
 //! CPU after a wait for them (`VICTORY_CARD_STEPS`, see [`stage`]).
 
+#[cfg(windows)]
+#[allow(unused_imports)]
+use crate::barrier_count::Counted as _;
 use std::sync::Arc;
 
 use super::*;
@@ -865,7 +868,7 @@ fn record(
     unsafe {
         if first {
             // What earlier lists' shaders wrote, first.
-            list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+            list.counted_barrier(concat!(file!(), ":", line!()), &[D3D12_RESOURCE_BARRIER {
                 Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
                 Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
                 Anonymous: D3D12_RESOURCE_BARRIER_0 {
@@ -875,17 +878,17 @@ fn record(
                 },
             }]);
         } else {
-            list.ResourceBarrier(&[transition(between, constants, dest)]);
+            list.counted_barrier(concat!(file!(), ":", line!()), &[transition(between, constants, dest)]);
         }
         for &(buffer, offset, at, len) in reads {
             list.CopyBufferRegion(between, at, buffer, offset, len);
         }
-        list.ResourceBarrier(&barriers);
+        list.counted_barrier(concat!(file!(), ":", line!()), &barriers);
         for &(buffer, offset, at, len) in writes {
             list.CopyBufferRegion(buffer, offset, between, at, len);
         }
         if !done.is_empty() {
-            list.ResourceBarrier(&done);
+            list.counted_barrier(concat!(file!(), ":", line!()), &done);
         }
     }
 }
@@ -1891,7 +1894,7 @@ mod tests {
                 }
                 a.list.CopyBufferRegion(&first.buffer, 4500, &upload, 0, 300);
                 a.list
-                    .ResourceBarrier(&[transition(&first.buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)]);
+                    .counted_barrier(concat!(file!(), ":", line!()), &[transition(&first.buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)]);
             }
             a.close();
             host.execute_own(&a);

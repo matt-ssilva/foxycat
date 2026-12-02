@@ -46,6 +46,9 @@
 //! direction ([`Role::Miss`]); the screen-space resolve that comes next
 //! still writes what it found over it.
 
+#[cfg(windows)]
+#[allow(unused_imports)]
+use crate::barrier_count::Counted as _;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use std::sync::{Mutex, OnceLock};
@@ -625,7 +628,7 @@ fn pass() -> Option<&'static Pass> {
 fn uav_barrier(list: &ID3D12GraphicsCommandList) {
     let barrier = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
     // SAFETY: an open list; the barrier names no resource.
-    unsafe { list.ResourceBarrier(&[barrier]) };
+    unsafe { list.counted_barrier(concat!(file!(), ":", line!()), &[barrier]) };
 }
 
 /// Whether the light of a frame has been kept: the estimate has something

@@ -8,6 +8,9 @@
 //! buffer, behind the title's picture: saved frames and the frame recorder
 //! see the title's own.
 
+#[cfg(windows)]
+#[allow(unused_imports)]
+use crate::barrier_count::Counted as _;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -440,7 +443,7 @@ impl Panel {
         unsafe {
             if std::mem::take(&mut buffers.fresh) {
                 list.CopyResource(&buffers.card, &buffers.uploads[buffers.turn].0);
-                list.ResourceBarrier(&[transition(
+                list.counted_barrier(concat!(file!(), ":", line!()), &[transition(
                     &buffers.card,
                     D3D12_RESOURCE_STATE_COPY_DEST,
                     D3D12_RESOURCE_STATE_COPY_SOURCE,

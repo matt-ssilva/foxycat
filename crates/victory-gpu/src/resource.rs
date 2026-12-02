@@ -5,6 +5,9 @@
 //! buffers a host copy when a draw reads them (`shadow`).
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+#[cfg(windows)]
+#[allow(unused_imports)]
+use crate::barrier_count::Counted as _;
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::ffi::c_void;
 use std::ptr::NonNull;
@@ -3996,7 +3999,7 @@ mod tests {
                 let list: ID3D12GraphicsCommandList =
                     device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
                 if aliasing {
-                    list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                    list.counted_barrier(concat!(file!(), ":", line!()), &[D3D12_RESOURCE_BARRIER {
                         Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
                         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
                         Anonymous: D3D12_RESOURCE_BARRIER_0 {
@@ -4019,8 +4022,8 @@ mod tests {
                         }),
                     },
                 };
-                list.ResourceBarrier(&[transition(D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
-                list.ResourceBarrier(&[transition(D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)]);
+                list.counted_barrier(concat!(file!(), ":", line!()), &[transition(D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                list.counted_barrier(concat!(file!(), ":", line!()), &[transition(D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)]);
                 list.Close()
             }
         };
@@ -4561,7 +4564,7 @@ mod tests {
         };
         // SAFETY: an open list, live resources, locations in the host layout.
         unsafe {
-            back.list.ResourceBarrier(&[crate::host::transition(
+            back.list.counted_barrier(concat!(file!(), ":", line!()), &[crate::host::transition(
                 host_image,
                 D3D12_RESOURCE_STATES(before as i32),
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -4729,19 +4732,19 @@ mod tests {
         unsafe {
             let l = &list.list;
             // The pattern into the twin, the twin into the depth texture.
-            l.ResourceBarrier(&[moved(twin, written, dest), moved(host_depth, tested, dest)]);
+            l.counted_barrier(concat!(file!(), ":", line!()), &[moved(twin, written, dest), moved(host_depth, tested, dest)]);
             l.CopyTextureRegion(&whole(twin), 0, 0, 0, &rows(&upload, 0), None);
-            l.ResourceBarrier(&[moved(twin, dest, source)]);
+            l.counted_barrier(concat!(file!(), ":", line!()), &[moved(twin, dest, source)]);
             l.CopyResource(host_depth, twin);
             // Zeros over the twin, then the depth texture back into it.
-            l.ResourceBarrier(&[moved(twin, source, dest)]);
+            l.counted_barrier(concat!(file!(), ":", line!()), &[moved(twin, source, dest)]);
             l.CopyTextureRegion(&whole(twin), 0, 0, 0, &rows(&upload, 1024), None);
-            l.ResourceBarrier(&[moved(host_depth, dest, source)]);
+            l.counted_barrier(concat!(file!(), ":", line!()), &[moved(host_depth, dest, source)]);
             l.CopyResource(twin, host_depth);
             // The twin read back; both textures to the states they had.
-            l.ResourceBarrier(&[moved(twin, dest, source)]);
+            l.counted_barrier(concat!(file!(), ":", line!()), &[moved(twin, dest, source)]);
             l.CopyTextureRegion(&rows(&readback, 0), 0, 0, 0, &whole(twin), None);
-            l.ResourceBarrier(&[
+            l.counted_barrier(concat!(file!(), ":", line!()), &[
                 moved(twin, source, written),
                 moved(host_depth, source, tested),
             ]);
@@ -4905,9 +4908,9 @@ mod tests {
         // SAFETY: an open list and live resources.
         unsafe {
             let l = &fill.list;
-            l.ResourceBarrier(&[moved(twin, written, dest)]);
+            l.counted_barrier(concat!(file!(), ":", line!()), &[moved(twin, written, dest)]);
             l.CopyTextureRegion(&whole(twin, 0), 0, 0, 0, &rows(&upload, pattern_rows), None);
-            l.ResourceBarrier(&[moved(twin, dest, written)]);
+            l.counted_barrier(concat!(file!(), ":", line!()), &[moved(twin, dest, written)]);
         }
         fill.close();
         host.execute(&[&fill]);
@@ -4927,10 +4930,10 @@ mod tests {
         // SAFETY: an open list and live resources; a whole subresource.
         unsafe {
             let l = &back.list;
-            l.ResourceBarrier(&[moved(host_depth, state, source)]);
+            l.counted_barrier(concat!(file!(), ":", line!()), &[moved(host_depth, state, source)]);
             let (to, from) = (rows(&readback, plane), whole(host_depth, 1));
             l.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-            l.ResourceBarrier(&[moved(host_depth, source, state)]);
+            l.counted_barrier(concat!(file!(), ":", line!()), &[moved(host_depth, source, state)]);
         }
         back.close();
         host.execute(&[&back]);
@@ -5132,9 +5135,9 @@ mod tests {
         // SAFETY: an open list and live resources.
         unsafe {
             let l = &fill.list;
-            l.ResourceBarrier(&[moved(plane, written, dest)]);
+            l.counted_barrier(concat!(file!(), ":", line!()), &[moved(plane, written, dest)]);
             l.CopyTextureRegion(&whole(plane), 0, 0, 0, &rows(&upload, rows_of(53)), None);
-            l.ResourceBarrier(&[moved(plane, dest, written)]);
+            l.counted_barrier(concat!(file!(), ":", line!()), &[moved(plane, dest, written)]);
         }
         fill.close();
         host.execute(&[&fill]);
@@ -5222,7 +5225,7 @@ float4 lit() : SV_Target { return 1.0; }
         unsafe {
             let l = &back.list;
             if state != tested {
-                l.ResourceBarrier(&[moved(host_depth, state, tested)]);
+                l.counted_barrier(concat!(file!(), ":", line!()), &[moved(host_depth, state, tested)]);
             }
             l.ClearRenderTargetView(colour, &[0.0; 4], None);
             l.SetGraphicsRootSignature(&signature);
@@ -5248,7 +5251,7 @@ float4 lit() : SV_Target { return 1.0; }
                 l.SetGraphicsRoot32BitConstant(0, class, 0);
                 l.DrawInstanced(3, 1, 0, 0);
             }
-            l.ResourceBarrier(&[moved(&target, drawn, source)]);
+            l.counted_barrier(concat!(file!(), ":", line!()), &[moved(&target, drawn, source)]);
             let (to, from) = (rows(&readback, rows_of(61)), whole(&target));
             l.CopyTextureRegion(&to, 0, 0, 0, &from, None);
         }

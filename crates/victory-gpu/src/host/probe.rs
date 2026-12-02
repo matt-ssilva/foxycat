@@ -478,6 +478,7 @@ impl HostList {
     /// Just before one of the title's commands is recorded: `what` it is, its program (by
     /// address, with its name) and, for an indirect execution, its most records.
     pub(crate) fn probe_before(&self, what: What, pipeline: usize, name: &str, records: u32) {
+        crate::barrier_count::work(self, matches!(what, What::Dispatch | What::IndirectDispatch));
         if !self.probing() {
             return;
         }
@@ -538,6 +539,9 @@ impl HostList {
 
     /// Before (`begins`) and after our batched clamp of indirect arguments.
     pub(crate) fn probe_clamp(&self, begins: bool) {
+        if begins {
+            crate::barrier_count::clamp(self);
+        }
         if !self.probing() {
             return;
         }

@@ -5,6 +5,9 @@
 //! (unless `VICTORY_LATE_WAIT=1`, see [`late`]);
 //! overlap them with per-submission fences once more than clears run.
 
+#[cfg(windows)]
+#[allow(unused_imports)]
+use crate::barrier_count::Counted as _;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -1551,6 +1554,9 @@ pub(crate) struct HostList {
     /// decided yet, 1 stamped, 2 not; and its stamps.
     probe_state: std::sync::atomic::AtomicU8,
     probe: Mutex<probe::Probe>,
+    /// The last of the title's commands recorded in this recording: 0 none, 1 drawing, 2
+    /// computing (`VICTORY_BARRIER_COUNT`, [`crate::barrier_count`]).
+    pub(crate) work_kind: std::sync::atomic::AtomicU8,
 }
 
 /// A list's prelude: an allocator and a closed list.
@@ -2105,17 +2111,17 @@ fn record_twin_copy(
     // SAFETY: an open list and live resources; the buffer was made as big
     // as these footprints, and rests in the common state between copies.
     unsafe {
-        list.ResourceBarrier(&[transition(through, common, dest)]);
+        list.counted_barrier(concat!(file!(), ":", line!()), &[transition(through, common, dest)]);
         for (i, row) in rows.iter().enumerate() {
             let index = first_from + i as u32;
             list.CopyTextureRegion(&placed(row), 0, 0, 0, &subresource(from, index), None);
         }
-        list.ResourceBarrier(&[transition(through, dest, source)]);
+        list.counted_barrier(concat!(file!(), ":", line!()), &[transition(through, dest, source)]);
         for (i, row) in rows.iter().enumerate() {
             let index = first_to + i as u32;
             list.CopyTextureRegion(&subresource(to, index), 0, 0, 0, &placed(row), None);
         }
-        list.ResourceBarrier(&[transition(through, source, common)]);
+        list.counted_barrier(concat!(file!(), ":", line!()), &[transition(through, source, common)]);
     }
 }
 
@@ -5168,6 +5174,7 @@ impl Host {
                 stamps: OnceLock::new(),
                 probe_state: std::sync::atomic::AtomicU8::new(0),
                 probe: Mutex::default(),
+                work_kind: std::sync::atomic::AtomicU8::new(0),
             })
         }
     }
@@ -5461,7 +5468,7 @@ impl Host {
                         }
                     }
                     if !sent.is_empty() {
-                        list.ResourceBarrier(&sent);
+                        list.counted_barrier(concat!(file!(), ":", line!()), &sent);
                     }
                     let mut bound_batch: Option<bool> = None;
                     let batch_enabled = card_batch();
@@ -5644,7 +5651,7 @@ impl Host {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
                     // What the submission's shaders wrote, first.
-                    list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                    list.counted_barrier(concat!(file!(), ":", line!()), &[D3D12_RESOURCE_BARRIER {
                         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
                         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
                         Anonymous: D3D12_RESOURCE_BARRIER_0 {
@@ -7958,6 +7965,7 @@ impl HostList {
     pub(crate) fn reset(&self) {
         // What the card's stamps in it said, if it was stamped (`VICTORY_GPU_PROBE`).
         self.probe_harvest();
+        self.work_kind.store(0, Ordering::Relaxed);
         // Before the epoch moves on below.
         let left_open = self.still_left_open();
         self.changed_something();
@@ -8141,7 +8149,7 @@ impl HostList {
                 D3D12_RESOURCE_STATES(wanted as i32),
             );
             // SAFETY: an open list and a live texture.
-            unsafe { self.list.ResourceBarrier(&[barrier]) };
+            unsafe { self.list.counted_barrier(concat!(file!(), ":", line!()), &[barrier]) };
         }
     }
 
@@ -8467,10 +8475,10 @@ impl HostList {
             allocator.Reset().and_then(|()| {
                 list.Reset(allocator, None)?;
                 if !aliasing.is_empty() {
-                    list.ResourceBarrier(&aliasing);
+                    list.counted_barrier(concat!(file!(), ":", line!()), &aliasing);
                 }
                 if !to_copy.is_empty() {
-                    list.ResourceBarrier(&to_copy);
+                    list.counted_barrier(concat!(file!(), ":", line!()), &to_copy);
                 }
                 for (depth, twin, colour) in &syncs {
                     record_twin_copy(list, &depth.texture, twin, *colour);
@@ -8479,7 +8487,7 @@ impl HostList {
                     upload.record(list);
                 }
                 if !barriers.is_empty() {
-                    list.ResourceBarrier(&barriers);
+                    list.counted_barrier(concat!(file!(), ":", line!()), &barriers);
                 }
                 list.Close()
             })
@@ -8857,13 +8865,13 @@ impl HostList {
         // SAFETY: an open list; the buffer is the list's own and in the
         // common state at the start of every recording.
         unsafe {
-            self.list.ResourceBarrier(&[transition(
+            self.list.counted_barrier(concat!(file!(), ":", line!()), &[transition(
                 card,
                 D3D12_RESOURCE_STATE_COMMON,
                 D3D12_RESOURCE_STATE_COPY_DEST,
             )]);
             list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
-            self.list.ResourceBarrier(&[transition(
+            self.list.counted_barrier(concat!(file!(), ":", line!()), &[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -8886,13 +8894,13 @@ impl HostList {
         // SAFETY: an open list; both buffers are the list's own. The
         // mapped one is promoted from common to the copy destination.
         unsafe {
-            self.list.ResourceBarrier(&[transition(
+            self.list.counted_barrier(concat!(file!(), ":", line!()), &[transition(
                 card,
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
             self.list.CopyBufferRegion(mapped, 4, card, 4, 16);
-            self.list.ResourceBarrier(&[transition(
+            self.list.counted_barrier(concat!(file!(), ":", line!()), &[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
                 D3D12_RESOURCE_STATE_COMMON,
@@ -8962,7 +8970,7 @@ impl HostList {
         if !barriers.is_empty() {
             // SAFETY: an open list and live buffers this recording left in
             // `INDIRECT_ARGUMENT`.
-            unsafe { self.list.ResourceBarrier(&barriers) };
+            unsafe { self.list.counted_barrier(concat!(file!(), ":", line!()), &barriers) };
         }
     }
 
@@ -8987,7 +8995,7 @@ impl HostList {
         );
         // SAFETY: an open list and a live buffer this recording left in
         // `INDIRECT_ARGUMENT`.
-        unsafe { self.list.ResourceBarrier(&[barrier]) };
+        unsafe { self.list.counted_barrier(concat!(file!(), ":", line!()), &[barrier]) };
     }
 
     /// The state the list's indirect scratch buffer `scratch` is in at this
@@ -11042,6 +11050,7 @@ impl Meter {
         two_queues::line(frames);
         spans::line(frames);
         probe::line();
+        crate::barrier_count::line(frames);
         crate::shadow::back_line(frames);
         submit_split_line(frames);
         fresh_open_line(frames);
@@ -11603,7 +11612,7 @@ impl Host {
                         pre.push(transition(over, over_state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
                     }
                     pre.push(transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET));
-                    list.ResourceBarrier(&pre);
+                    list.counted_barrier(concat!(file!(), ":", line!()), &pre);
                     let compose_slot = slot.map_or(0, |i| i + 1);
                     if let Err(err) = composer.record(
                         self,
@@ -11642,7 +11651,7 @@ impl Host {
                         D3D12_RESOURCE_STATE_RENDER_TARGET,
                         D3D12_RESOURCE_STATE_COPY_DEST,
                     ));
-                    list.ResourceBarrier(&post);
+                    list.counted_barrier(concat!(file!(), ":", line!()), &post);
                     true
                 } else {
                     false
@@ -11660,20 +11669,20 @@ impl Host {
                     D3D12_RESOURCE_STATE_PRESENT,
                     D3D12_RESOURCE_STATE_COPY_DEST,
                 ));
-                list.ResourceBarrier(&pre);
+                list.counted_barrier(concat!(file!(), ":", line!()), &pre);
                 list.CopyResource(&back, texture);
             }
             #[cfg(feature = "diagnostics")]
             let capture = crate::capture::wanted(frame)
                 .then(|| {
                     if composed {
-                        list.ResourceBarrier(&[transition(
+                        list.counted_barrier(concat!(file!(), ":", line!()), &[transition(
                             &back,
                             D3D12_RESOURCE_STATE_COPY_DEST,
                             D3D12_RESOURCE_STATE_COPY_SOURCE,
                         )]);
                         let res = crate::capture::read_back(&self.device, list, &back);
-                        list.ResourceBarrier(&[transition(
+                        list.counted_barrier(concat!(file!(), ":", line!()), &[transition(
                             &back,
                             D3D12_RESOURCE_STATE_COPY_SOURCE,
                             D3D12_RESOURCE_STATE_COPY_DEST,
@@ -11700,7 +11709,7 @@ impl Host {
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
             if composed {
-                list.ResourceBarrier(&[transition(
+                list.counted_barrier(concat!(file!(), ":", line!()), &[transition(
                     &back,
                     D3D12_RESOURCE_STATE_COPY_DEST,
                     D3D12_RESOURCE_STATE_PRESENT,
@@ -11715,7 +11724,7 @@ impl Host {
                     D3D12_RESOURCE_STATE_COPY_DEST,
                     D3D12_RESOURCE_STATE_PRESENT,
                 ));
-                list.ResourceBarrier(&post);
+                list.counted_barrier(concat!(file!(), ":", line!()), &post);
             }
             // FSR 3 frame generation: this frame's prepare dispatch, last in
             // the list before the Present (its own descriptor heaps).
