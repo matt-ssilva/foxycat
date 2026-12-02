@@ -31,10 +31,11 @@ pub(super) struct Spans {
     /// [`super::probe`]) of the submission that had its lists, if it was such a one; what
     /// those submissions add up to (they are in `sums` too), the frames among them, and the
     /// last of those.
+    /// Each by how the frame was stamped: around each command, in groups.
     probed: Vec<Option<u64>>,
-    probed_sums: Sums,
-    probed_frames: u64,
-    last_probed: u64,
+    probed_sums: [Sums; 2],
+    probed_frames: [u64; 2],
+    last_probed: [u64; 2],
 }
 
 // SAFETY: free-threaded objects and a mapping only read behind a lock.
@@ -108,10 +109,11 @@ impl Host {
         };
         spans.sums.add(start, end);
         if let Some(frame) = std::mem::replace(&mut spans.probed[i], probed) {
-            spans.probed_sums.add(start, end);
-            if frame != spans.last_probed {
-                spans.probed_frames += 1;
-                spans.last_probed = frame;
+            let m = usize::from(super::probe::mode(frame) > 0);
+            spans.probed_sums[m].add(start, end);
+            if frame != spans.last_probed[m] {
+                spans.probed_frames[m] += 1;
+                spans.last_probed[m] = frame;
             }
         }
         Some([spans.lists[2 * i].clone(), spans.lists[2 * i + 1].clone()])
@@ -156,9 +158,9 @@ impl Host {
                 next: 0,
                 sums: Sums::default(),
                 probed: vec![None; SPANS],
-                probed_sums: Sums::default(),
-                probed_frames: 0,
-                last_probed: u64::MAX,
+                probed_sums: [Sums::default(); 2],
+                probed_frames: [0; 2],
+                last_probed: [u64::MAX; 2],
             })
         }
     }
@@ -219,16 +221,23 @@ pub(super) fn line(frames: f64) {
     };
     let last = spans.sums.last;
     let s = std::mem::replace(&mut spans.sums, Sums { last, ..Sums::default() });
-    let last = spans.probed_sums.last;
-    let probed = std::mem::replace(&mut spans.probed_sums, Sums { last, ..Sums::default() });
+    let probed = spans.probed_sums;
+    for sums in &mut spans.probed_sums {
+        *sums = Sums { last: sums.last, ..Sums::default() };
+    }
     let probed_frames = std::mem::take(&mut spans.probed_frames);
-    if probed_frames > 0 {
+    if probed_frames.iter().sum::<u64>() > 0 {
         let busy = |ticks: u64, n: f64| ticks as f64 / spans.ticks_per_ms / n.max(1.0);
+        let others = s.busy.saturating_sub(probed[0].busy + probed[1].busy);
         tracing::info!(
-            "the card's own stamps in frames it also stamped inside lists (VICTORY_GPU_PROBE): working {:.1} ms per such frame ({probed_frames} frames, {} submissions), {:.1} ms per other frame",
-            busy(probed.busy, probed_frames as f64),
-            probed.count,
-            busy(s.busy.saturating_sub(probed.busy), frames - probed_frames as f64)
+            "the card's own stamps in frames it also stamped inside lists (VICTORY_GPU_PROBE): working {:.1} ms per frame stamped around each command ({} frames, {} submissions), {:.1} ms per frame stamped in groups ({} frames, {} submissions), {:.1} ms per other frame",
+            busy(probed[0].busy, probed_frames[0] as f64),
+            probed_frames[0],
+            probed[0].count,
+            busy(probed[1].busy, probed_frames[1] as f64),
+            probed_frames[1],
+            probed[1].count,
+            busy(others, frames - (probed_frames[0] + probed_frames[1]) as f64)
         );
     }
     let ms = |ticks: u64| ticks as f64 / spans.ticks_per_ms / frames;
