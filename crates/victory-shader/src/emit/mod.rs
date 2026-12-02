@@ -188,14 +188,15 @@ thread_local! {
 /// default. Part of the translation: the shader cache keys on it
 /// (`victory-gpu`'s does, while it is on).
 /// Whether constant buffers a program reads from a descriptor table at a fixed place are bound
-/// as root CBVs of the host's (`VICTORY_TABLE_ROOT_CBVS=1`; off by default since perf14: perf12
-/// and perf13 bound them and the frame rate did not rise), not read from the view heap: the host then needs no table made afresh for each draw to hold them (a constant buffer
+/// as root CBVs of the host's (`VICTORY_TABLE_ROOT_CBVS`, on unless `0`; perf14 had it off: in
+/// perf12 and perf13 most stayed in the heap for want of room, perf15 binds nearly all), not
+/// read from the view heap: the host then needs no table made afresh for each draw to hold them (a constant buffer
 /// must be 256-byte aligned on the host, 16 on the console), and the table's other descriptors
 /// are read where the title's heap has them. Part of the translation: the shader cache keys on
 /// it.
 pub fn table_root_cbvs() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TABLE_ROOT_CBVS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TABLE_ROOT_CBVS").is_none_or(|v| v != "0"))
 }
 
 /// Constant buffers translated programs read, by what decided whether one read from a table
@@ -205,7 +206,7 @@ pub static TABLE_CBV_REASONS: [std::sync::atomic::AtomicU64; 12] = [const { std:
 
 /// What each of [`TABLE_CBV_REASONS`] counts.
 pub const TABLE_CBV_REASON_NAMES: [&str; 12] = [
-    "can be a root CBV (bound as one with VICTORY_TABLE_ROOT_CBVS=1)",
+    "can be a root CBV (bound as one unless VICTORY_TABLE_ROOT_CBVS=0)",
     "read per lane (waterfall)",
     "its descriptor's load is not tracked",
     "loaded through a root parameter that is not a table",

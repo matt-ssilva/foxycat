@@ -659,6 +659,10 @@ impl HostPipeline {
                 });
             }
         }
+        let with_cbvs = bound.iter().filter(|b| !b.translated().host.table_cbvs.is_empty()).count() as u32;
+        if as_tables && dwords + with_cbvs > 64 {
+            tracing::warn!(dwords, with_cbvs, ?shaders, "no room in the root signature even for tables of the constant buffers of tables: the pipeline will be refused (VICTORY_TABLE_ROOT_CBVS=0 leaves them in the heap)");
+        }
         if as_tables {
             static ONCE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if ONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {

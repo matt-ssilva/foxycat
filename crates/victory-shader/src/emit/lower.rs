@@ -7990,9 +7990,9 @@ impl<'a> Lower<'a> {
     /// them at least as one table of the host's (one dword: the host makes them root CBVs, two
     /// dwords each, where all of them fit, `crate::pipeline` of victory-gpu): a stage's other
     /// parameters within 30 dwords (61 for a compute program, alone in its root signature),
-    /// counting 4 dwords for each root view of the title's and 8 for ours. (perf12 also left
-    /// room for two dwords each here, and most stayed in the heap: 10,000 to 17,000 tables a
-    /// frame still made afresh for them.)
+    /// counting 2 dwords for each root view of the title's and 4 for ours. (perf14 counted 4
+    /// and 8, and 39% of the constant buffers read from tables were left in the heap for want
+    /// of room, while no pipeline of perf13 needed the host's table of them.)
     /// Else why not, as an index of [`super::TABLE_CBV_REASONS`]. (Decided whatever the switch.)
     fn table_root_cbv(&self, src: &Source, load: Site, first: u8) -> Result<(u8, u32), usize> {
         if self.x.res.waterfall.loads.contains(&load) {
@@ -8025,7 +8025,9 @@ impl<'a> Lower<'a> {
         let user = layout.iter().map(|p| u32::from(p.user_data) + p.sgprs.max(1)).max().unwrap_or(0).next_multiple_of(4);
         let views = layout.iter().filter(|p| p.root == RootType::Descriptor).count() as u32;
         let limit = if self.x.native.stage == HwStage::Cs { 62 } else { 31 };
-        let used = user + 4 * views + 8;
+        // The host's own room check decides root CBVs or one table of them; this one only keeps
+        // programs whose other parameters alone would leave no dword for that table.
+        let used = user + 2 * views + 4;
         if used + 1 > limit {
             return Err(9);
         }
