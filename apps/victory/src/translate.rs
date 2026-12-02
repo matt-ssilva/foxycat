@@ -477,6 +477,9 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     for (why, (n, hash)) in failed {
         println!("  {n:>5}  {why}  (e.g. {hash})");
     }
+    for line in victory_shader::emit::table_cbv_reasons_lines() {
+        println!("{line}");
+    }
     Ok(())
 }
 

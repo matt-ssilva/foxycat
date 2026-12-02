@@ -7993,36 +7993,46 @@ impl<'a> Lower<'a> {
     /// counting 4 dwords for each root view of the title's and 8 for ours. (perf12 also left
     /// room for two dwords each here, and most stayed in the heap: 10,000 to 17,000 tables a
     /// frame still made afresh for them.)
-    fn table_root_cbv(&self, src: &Source, load: Site, first: u8) -> Option<(u8, u32)> {
-        if !super::table_root_cbvs() || self.x.res.waterfall.loads.contains(&load) {
-            return None;
+    /// Else why not, as an index of [`super::TABLE_CBV_REASONS`]. (Decided whatever the switch.)
+    fn table_root_cbv(&self, src: &Source, load: Site, first: u8) -> Result<(u8, u32), usize> {
+        if self.x.res.waterfall.loads.contains(&load) {
+            return Err(1);
         }
-        let a = self.scalar.get(&load)?;
-        let rp = self.x.native.layout.get(a.param)?;
+        let a = self.scalar.get(&load).ok_or(2usize)?;
+        let rp = self.x.native.layout.get(a.param).ok_or(3usize)?;
         if rp.root != RootType::Table {
-            return None;
+            return Err(3);
         }
         let li: &Inst = &self.x.p.blocks[load.0].insts[load.1];
         let Fields::Smem { soffset, .. } = &li.fields else {
-            return None;
+            return Err(4);
         };
         if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
-            return None;
+            return Err(5);
         }
         let dword = (a.offset / 4) + u32::from(first);
-        let u = self.used_kind(src)?;
-        if u.kind != ResourceType::Cbv || u.table_offset_dwords != dword || u.root != RootType::Table {
-            return None;
+        let u = self.used_kind(src).ok_or(6usize)?;
+        if u.kind != ResourceType::Cbv || u.root != RootType::Table {
+            return Err(7);
+        }
+        if u.table_offset_dwords != dword {
+            return Err(8);
         }
         if self.s.table_cbvs.iter().any(|r| r.0 == u.slot && r.1 == dword) {
-            return Some((u.slot, dword));
+            return Ok((u.slot, dword));
         }
         let layout = &self.x.native.layout;
         let user = layout.iter().map(|p| u32::from(p.user_data) + p.sgprs.max(1)).max().unwrap_or(0).next_multiple_of(4);
         let views = layout.iter().filter(|p| p.root == RootType::Descriptor).count() as u32;
         let limit = if self.x.native.stage == HwStage::Cs { 62 } else { 31 };
         let used = user + 4 * views + 8;
-        (used + 1 <= limit && self.s.table_cbvs.len() < 16).then_some((u.slot, dword))
+        if used + 1 > limit {
+            return Err(9);
+        }
+        if self.s.table_cbvs.len() >= 16 {
+            return Err(10);
+        }
+        Ok((u.slot, dword))
     }
 
     /// A handle for the descriptor `src` read at `site`.
@@ -8033,19 +8043,26 @@ impl<'a> Lower<'a> {
         sampler: bool,
         props: (u32, u32),
     ) -> Result<V, Why> {
+        if props.0 == 13 && !sampler && !matches!(src, Source::Loaded { .. }) {
+            super::TABLE_CBV_REASONS[11].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         match src {
             Source::Loaded { load, first } => {
                 let key = (self.cur, *load, *first, sampler, props);
                 if let Some(&h) = self.handles.get(&key) {
                     return Ok(h);
                 }
-                if props.0 == 13
-                    && !sampler
-                    && let Some((slot, dword)) = self.table_root_cbv(src, *load, *first)
-                {
-                    let h = self.s.table_cbv_handle(slot, dword);
-                    self.handles.insert(key, h);
-                    return Ok(h);
+                if props.0 == 13 && !sampler {
+                    let decided = self.table_root_cbv(src, *load, *first);
+                    let reason = decided.err().unwrap_or(0);
+                    super::TABLE_CBV_REASONS[reason].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if let Ok((slot, dword)) = decided
+                        && super::table_root_cbvs()
+                    {
+                        let h = self.s.table_cbv_handle(slot, dword);
+                        self.handles.insert(key, h);
+                        return Ok(h);
+                    }
                 }
                 let index = self.heap_index(*load, *first, sampler)?;
                 let (index, bounded) = self.raw_twin(src, index, sampler, props);

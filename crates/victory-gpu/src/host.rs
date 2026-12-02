@@ -1109,6 +1109,7 @@ fn create() -> windows::core::Result<Host> {
                 tracing::warn!("crash tracing asked for and not there: no device-removed data settings");
             }
         }
+        pix_capturer();
         let mut device: Option<ID3D12Device> = None;
         // Whether the device is on a software adapter, which may advertise a
         // feature it does not enforce.
@@ -1520,6 +1521,10 @@ pub(crate) struct HostList {
     /// depends on ([`HostList::changed_something`]); no two lists have the
     /// same.
     epoch: std::sync::atomic::AtomicU64,
+    /// The views brought up to date for a draw at an epoch of the list, by a hash of the view
+    /// and how it is read ([`HostList::readied`]): bringing them up to date again before
+    /// the epoch moves on finds nothing to do.
+    readied: Mutex<(u64, std::collections::HashSet<u64, std::hash::BuildHasherDefault<AddressHash>>)>,
     /// The title calls that may record into the list ([`HostList::title_call`]).
     title_calls: std::sync::atomic::AtomicU64,
     /// The run of indirect executions the list's last one belongs to
@@ -5150,6 +5155,7 @@ impl Host {
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
+                readied: Mutex::default(),
                 title_calls: std::sync::atomic::AtomicU64::new(0),
                 indirect_run: Mutex::default(),
                 holding: std::sync::atomic::AtomicBool::new(false),
@@ -8008,6 +8014,27 @@ impl HostList {
         self.epoch.load(Ordering::Relaxed)
     }
 
+    /// Whether the view `key` names (a hash of the view and how it is read) was brought up to
+    /// date for a draw of this list since its epoch last moved on: then again finds nothing
+    /// to do (`crate::draw`'s `readable`, `VICTORY_READY_VIEWS`).
+    pub(crate) fn readied(&self, key: u64) -> bool {
+        let epoch = self.epoch();
+        let readied = self.readied.lock().unwrap_or_else(|e| e.into_inner());
+        readied.0 == epoch && readied.1.contains(&key)
+    }
+
+    /// The view `key` names was brought up to date for a draw, as the list is now (its epoch
+    /// after it: bringing it up to date may have moved it on).
+    pub(crate) fn note_readied(&self, key: u64) {
+        let epoch = self.epoch();
+        let mut readied = self.readied.lock().unwrap_or_else(|e| e.into_inner());
+        if readied.0 != epoch {
+            readied.0 = epoch;
+            readied.1.clear();
+        }
+        readied.1.insert(key);
+    }
+
     /// A title call that may record into the list (all but indirect
     /// executions and calls that only change what the next draw or dispatch
     /// binds, `crate::list`): the indirect execution held back, if one is,
@@ -9310,6 +9337,38 @@ impl HostList {
             add(C::Refreshes, refreshes);
             add(C::RefreshBytes, refreshed);
         }
+    }
+}
+
+/// With `VICTORY_PIX=1`, PIX on Windows' GPU capturer, loaded before the device is made: PIX
+/// can then attach to the process and take GPU captures (the card's time call by call). The
+/// newest version installed under `C:\Program Files\Microsoft PIX`.
+fn pix_capturer() {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+    if !std::env::var_os("VICTORY_PIX").is_some_and(|v| v == "1") {
+        return;
+    }
+    let base = std::path::Path::new(r"C:\Program Files\Microsoft PIX");
+    let newest = std::fs::read_dir(base).ok().and_then(|dir| {
+        dir.filter_map(Result::ok)
+            .map(|e| e.path().join("WinPixGpuCapturer.dll"))
+            .filter(|p| p.is_file())
+            .max()
+    });
+    let Some(path) = newest else {
+        tracing::warn!(?base, "VICTORY_PIX=1: no WinPixGpuCapturer.dll under PIX's folder (is PIX on Windows installed?)");
+        return;
+    };
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: a NUL-terminated full path; its own folder and System32 only.
+    let module = unsafe {
+        LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32)
+    };
+    if module.is_null() {
+        tracing::warn!(?path, error = %std::io::Error::last_os_error(), "VICTORY_PIX=1: PIX's GPU capturer did not load");
+    } else {
+        tracing::info!(?path, "VICTORY_PIX=1: PIX's GPU capturer loaded: PIX can attach to this process for GPU captures");
     }
 }
 

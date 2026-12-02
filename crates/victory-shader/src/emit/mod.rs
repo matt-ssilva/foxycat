@@ -188,14 +188,50 @@ thread_local! {
 /// default. Part of the translation: the shader cache keys on it
 /// (`victory-gpu`'s does, while it is on).
 /// Whether constant buffers a program reads from a descriptor table at a fixed place are bound
-/// as root CBVs of the host's (`VICTORY_TABLE_ROOT_CBVS`, on unless `0`), not read from the view
-/// heap: the host then needs no table made afresh for each draw to hold them (a constant buffer
+/// as root CBVs of the host's (`VICTORY_TABLE_ROOT_CBVS=1`; off by default since perf14: perf12
+/// and perf13 bound them and the frame rate did not rise), not read from the view heap: the host then needs no table made afresh for each draw to hold them (a constant buffer
 /// must be 256-byte aligned on the host, 16 on the console), and the table's other descriptors
 /// are read where the title's heap has them. Part of the translation: the shader cache keys on
 /// it.
 pub fn table_root_cbvs() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TABLE_ROOT_CBVS").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TABLE_ROOT_CBVS").is_some_and(|v| v == "1"))
+}
+
+/// Constant buffers translated programs read, by what decided whether one read from a table
+/// could be bound as a root CBV ([`table_root_cbvs`]), counted at each place that reads one
+/// (in every build, whatever the switch: the shaders command prints them).
+pub static TABLE_CBV_REASONS: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
+
+/// What each of [`TABLE_CBV_REASONS`] counts.
+pub const TABLE_CBV_REASON_NAMES: [&str; 12] = [
+    "can be a root CBV (bound as one with VICTORY_TABLE_ROOT_CBVS=1)",
+    "read per lane (waterfall)",
+    "its descriptor's load is not tracked",
+    "loaded through a root parameter that is not a table",
+    "loaded by an instruction that is not a scalar memory load",
+    "a computed offset is added to the table's address",
+    "not in the used-resource list",
+    "listed as another kind of resource",
+    "listed at another dword of the table",
+    "no room in the root signature",
+    "more than 16 in the program",
+    "its descriptor is not loaded from a table (phi, select, built, per lane)",
+];
+
+/// [`TABLE_CBV_REASONS`] as lines, most first.
+pub fn table_cbv_reasons_lines() -> Vec<String> {
+    let mut all: Vec<(u64, &str)> = TABLE_CBV_REASONS
+        .iter()
+        .zip(TABLE_CBV_REASON_NAMES)
+        .map(|(n, name)| (n.load(std::sync::atomic::Ordering::Relaxed), name))
+        .filter(|&(n, _)| n > 0)
+        .collect();
+    all.sort_by(|a, b| b.0.cmp(&a.0));
+    let total: u64 = all.iter().map(|a| a.0).sum();
+    let mut lines = vec![format!("constant buffers read in translated programs, by place: {total}")];
+    lines.extend(all.into_iter().map(|(n, name)| format!("  {n:>8}  {name}")));
+    lines
 }
 
 pub fn early_depth() -> bool {

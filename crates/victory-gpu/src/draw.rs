@@ -6147,7 +6147,45 @@ fn zero_cbv(list: &HostList) -> Option<u64> {
     Some(gpu)
 }
 
+/// Views brought up to date for draws since the last line of the log, and of them the ones
+/// found already up to date at the list's epoch ([`readable`], `VICTORY_READY_VIEWS`).
+pub(crate) static READIED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Whether a view brought up to date for a draw is not again before the list's epoch moves on
+/// (`VICTORY_READY_VIEWS`, on unless `0`): the same views are brought up to date for thousands
+/// of draws a frame, ~20% of the list-translating threads' time in the perf10 profile. (As
+/// `VICTORY_READY_ONCE` does for a whole table read again.)
+fn ready_views() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_READY_VIEWS").is_none_or(|v| v != "0"))
+}
+
+/// Brings what `view` shows up to date for a draw of `list` that reads it as `kind`, once per
+/// epoch of the list ([`HostList::readied`]). Not once for the depth target the draw also
+/// tests: that the draw reads it is noted for the draw ([`TESTED_DEPTH`]).
 fn readable(list: &HostList, kind: ResourceType, view: &View) {
+    if !ready_views() {
+        return readable_now(list, kind, view);
+    }
+    let (tested, _) = TESTED_DEPTH.get();
+    let tested_here = tested != 0 && matches!(view, View::Shader(r, _) | View::Unordered(r, _, _) if *r == tested);
+    if tested_here {
+        return readable_now(list, kind, view);
+    }
+    let key = {
+        use std::hash::BuildHasher;
+        std::hash::BuildHasherDefault::<crate::host::AddressHash>::default().hash_one((view, kind, STORES.get()))
+    };
+    READIED[0].fetch_add(1, Ordering::Relaxed);
+    if list.readied(key) {
+        READIED[1].fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    readable_now(list, kind, view);
+    list.note_readied(key);
+}
+
+fn readable_now(list: &HostList, kind: ResourceType, view: &View) {
     const UNORDERED_ACCESS: u32 = 0x8;
     let placed = crate::descriptor::host::placed_texture(view);
     let view = placed.as_ref().unwrap_or(view);
