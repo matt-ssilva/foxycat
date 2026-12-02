@@ -3946,8 +3946,10 @@ impl State {
                 unsafe { list.list.SetComputeRoot32BitConstant(param, threads[0], word) };
             }
         }
+        list.probe_before(crate::host::probe::What::Dispatch, p.pso.as_raw() as usize, &p.name, 0);
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
+        list.probe_after();
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
@@ -4540,8 +4542,10 @@ impl State {
             if x > 65_535 {
                 once!(x, "a mesh dispatch of more groups than the host takes: cut");
             }
+            list.probe_before(crate::host::probe::What::Mesh, p.pso.as_raw() as usize, &p.name, 0);
             // SAFETY: an open list with everything set.
             unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
+            list.probe_after();
             self.drew(Some(p));
             self.mesh_scissor(list, false);
             DRAWN.fetch_add(1, Ordering::Relaxed);
@@ -5043,11 +5047,14 @@ impl State {
             if let Some(viewport) = frontend {
                 viewports(list, &[viewport]);
             }
+            let (address, name) = pipeline.map_or((0, ""), |p| (p.pso.as_raw() as usize, p.name.as_str()));
+            list.probe_before(crate::host::probe::What::Draw, address, name, 0);
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            list.probe_after();
             if frontend.is_some() {
                 viewports(list, &self.viewports);
             }
@@ -5255,11 +5262,14 @@ impl State {
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
+            let (address, name) = pipeline.map_or((0, ""), |p| (p.pso.as_raw() as usize, p.name.as_str()));
+            list.probe_before(crate::host::probe::What::Indexed, address, name, 0);
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
+            list.probe_after();
             self.drew(pipeline);
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -5609,6 +5619,7 @@ impl State {
                 if kind == MESH {
                     self.mesh_scissor(list, true);
                 }
+                list.probe_before(crate::host::probe::What::indirect(kind), p.pso.as_raw() as usize, &p.name, max);
                 // SAFETY: an open list with everything set; the scratch buffer and
                 // host copies are kept alive by the list, and the signature is cached.
                 unsafe {
@@ -5621,6 +5632,7 @@ impl State {
                         counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
                     )
                 };
+                list.probe_after();
                 if kind == MESH {
                     self.mesh_scissor(list, false);
                 }

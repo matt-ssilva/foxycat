@@ -1547,6 +1547,10 @@ pub(crate) struct HostList {
     /// and at the end, and where they are read back.
     #[cfg(feature = "diagnostics")]
     stamps: OnceLock<Option<(ID3D12QueryHeap, ID3D12Resource)>>,
+    /// Whether this recording is stamped by the card (`VICTORY_GPU_PROBE`, [`probe`]): 0 not
+    /// decided yet, 1 stamped, 2 not; and its stamps.
+    probe_state: std::sync::atomic::AtomicU8,
+    probe: Mutex<probe::Probe>,
 }
 
 /// A list's prelude: an allocator and a closed list.
@@ -3489,6 +3493,8 @@ struct Handoff {
     heaps: crate::descriptor::SyncedHeaps,
     /// The slots its steps on the card fill ([`off_line`]).
     slots: Option<card_steps::Slots>,
+    /// The frame its lists were stamped by the card in (`VICTORY_GPU_PROBE`), if they were.
+    stamped: Option<u64>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; a handoff is touched by the
@@ -4715,6 +4721,8 @@ pub(crate) use send::{goes_as_words, words_under};
 // build that is played is the one whose card time is measured.
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) mod spans;
+// The card's stamps inside lists (`VICTORY_GPU_PROBE`), likewise in every build.
+pub(crate) mod probe;
 mod torn;
 #[cfg(feature = "diagnostics")]
 mod traffic;
@@ -5158,6 +5166,8 @@ impl Host {
                 notes,
                 #[cfg(feature = "diagnostics")]
                 stamps: OnceLock::new(),
+                probe_state: std::sync::atomic::AtomicU8::new(0),
+                probe: Mutex::default(),
             })
         }
     }
@@ -6639,7 +6649,7 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         let sending = crate::timeline::ticks();
-        if let Some([front, behind]) = self.span_lists() {
+        if let Some([front, behind]) = self.span_lists(h.stamped) {
             h.lists.insert(0, Some(front));
             h.lists.push(Some(behind));
             h.firsts.iter_mut().for_each(|first| *first += 1);
@@ -6990,6 +7000,8 @@ impl Host {
         // The plan for two queues: the textures' states before the preludes
         // move them.
         let probe = two_queues::on().then(|| two_queues::probe(runs));
+        // Whether the card stamped inside its lists (`VICTORY_GPU_PROBE`), and in which frame.
+        let stamped = if probe::every() > 0 { runs.iter().find_map(|l| l.probed_frame()) } else { None };
         stage.next("submit: the sweep");
         let behind = late && flying();
         // Before this submission counts as started: what the sweep lets go
@@ -7191,6 +7203,7 @@ impl Host {
                 flown,
                 heaps: heaps_synced,
                 slots: own.as_mut().and_then(card_steps::Taken::slots),
+                stamped,
             };
             let sent = Sent {
                 number: this_submission,
@@ -7230,7 +7243,7 @@ impl Host {
         let sending = crate::timeline::ticks();
         if late {
             *submitted += 1;
-            if let Some([front, behind]) = self.span_lists() {
+            if let Some([front, behind]) = self.span_lists(stamped) {
                 lists.insert(0, Some(front));
                 lists.push(Some(behind));
                 firsts.iter_mut().for_each(|first| *first += 1);
@@ -7831,6 +7844,7 @@ impl HostList {
         self.batches_common();
         self.card_budget_out();
         self.take_coming();
+        self.probe_close();
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
             let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
@@ -7942,6 +7956,8 @@ impl HostList {
     /// Only after the list's last submission finished (every one is waited
     /// for).
     pub(crate) fn reset(&self) {
+        // What the card's stamps in it said, if it was stamped (`VICTORY_GPU_PROBE`).
+        self.probe_harvest();
         // Before the epoch moves on below.
         let left_open = self.still_left_open();
         self.changed_something();
@@ -8012,6 +8028,7 @@ impl HostList {
     pub(crate) fn title_call(&self) {
         self.title_calls.fetch_add(1, Ordering::Relaxed);
         self.flush_indirect();
+        self.probe_starts();
     }
 
     /// The title calls recorded into the list so far.
@@ -11024,6 +11041,7 @@ impl Meter {
         card_clock_line(frames, ms);
         two_queues::line(frames);
         spans::line(frames);
+        probe::line();
         crate::shadow::back_line(frames);
         submit_split_line(frames);
         fresh_open_line(frames);
