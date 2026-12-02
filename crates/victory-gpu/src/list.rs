@@ -889,10 +889,15 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             .collect();
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
+        // (Left out if it would repeat the last such wait with nothing recorded between,
+        // under `VICTORY_SKIP_REPEATED_WAITS=1`.)
         if barriers.iter().any(|b| {
             b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
         }) {
-            host.push(UAV_BARRIER);
+            if !list.skip_wait(1, crate::barrier_count::SKIPPED_BARRIERS) {
+                host.push(UAV_BARRIER);
+            }
+            list.mark_wait();
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
         }
@@ -2258,7 +2263,14 @@ extern "system" fn wait_value64(this: This, address: u64, comparison: u32, refer
 /// title texture (clears, copies) moves its host copy to the state it needs
 /// first, so only their ordering matters: one barrier on every shader
 /// write (the title's buffer barriers order compute passes).
-extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
+extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    // Measurement: what they hold (`VICTORY_BARRIER_COUNT`; the thin path tells when the
+    // title calls, and passes none here).
+    #[cfg(windows)]
+    // SAFETY: the title's array of `count` groups, or none.
+    unsafe {
+        crate::barrier_count::classify(count, groups)
+    };
     // Diagnostics: counted, and left out under `VICTORY_BARRIER_TEST=groups`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if count > 0 {
@@ -2273,13 +2285,18 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
     {
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
         with_state(this, |_, state| state.synced());
-        // SAFETY: the same layout; no resource named.
-        let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
-        // SAFETY: an open list.
-        unsafe { list.list.counted_barrier(concat!(file!(), ":", line!()), &[barrier]) };
+        // Left out if it would repeat the last such wait with nothing recorded between,
+        // under `VICTORY_SKIP_REPEATED_WAITS=1`.
+        if !list.skip_wait(1, crate::barrier_count::SKIPPED_GROUPS) {
+            // SAFETY: the same layout; no resource named.
+            let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+            // SAFETY: an open list.
+            unsafe { list.list.counted_barrier(concat!(file!(), ":", line!()), &[barrier]) };
+        }
+        list.mark_wait();
     }
     #[cfg(not(windows))]
-    let _ = (this, count);
+    let _ = (this, count, groups);
 }
 
 /// The bottom-of-pipe value writes `(address, value, flush, flags)`, 32 and

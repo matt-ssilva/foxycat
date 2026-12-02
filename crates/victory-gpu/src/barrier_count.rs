@@ -4,7 +4,14 @@
 //! the card's front end wait for its work to drain, and so does each switch between drawing
 //! and computing in one queue: what the counts per frame say is where those waits come from.
 //! Every `ResourceBarrier` of ours goes through [`Counted::counted_barrier`], which records it
-//! as before.
+//! as before. The title's enhanced barriers (`Barrier` with groups), each of which we record as
+//! a wait for every shader write, are also told apart by what they hold.
+//!
+//! `VICTORY_SKIP_REPEATED_WAITS=1` leaves out a wait for every shader write that would come
+//! right after another in the same list with nothing recorded between: the title's barriers
+//! of both kinds and our batched clamp's first wait. A list counts what is recorded into it
+//! (every title call, every command of the title's, every clamp of ours), and remembers
+//! that count at its last such wait.
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -26,6 +33,51 @@ pub(crate) fn on() -> bool {
         }
         on
     })
+}
+
+/// Whether a wait for every shader write right after another, with nothing recorded between,
+/// is left out (`VICTORY_SKIP_REPEATED_WAITS=1`).
+pub(crate) fn skip_repeated() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_SKIP_REPEATED_WAITS").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("a wait for every shader write right after another with nothing recorded between is left out (VICTORY_SKIP_REPEATED_WAITS)");
+        }
+        on
+    })
+}
+
+/// Waits for every shader write that repeat the last with nothing recorded between (left out
+/// under the switch): the title's enhanced barriers, its other barriers, our batched clamps'
+/// first waits.
+static SKIPPED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+pub(crate) const SKIPPED_GROUPS: usize = 0;
+pub(crate) const SKIPPED_BARRIERS: usize = 1;
+pub(crate) const SKIPPED_CLAMPS: usize = 2;
+
+impl HostList {
+    /// Whether the last wait for every shader write in this recording is the last thing
+    /// recorded but `own` (the title call asking, already counted).
+    pub(crate) fn right_after_wait(&self, own: u64) -> bool {
+        let mark = self.wait_mark.load(Ordering::Relaxed);
+        mark != u64::MAX && self.recorded.load(Ordering::Relaxed) == mark.wrapping_add(own)
+    }
+
+    /// A wait for every shader write stands here (recorded, or left out as repeated).
+    pub(crate) fn mark_wait(&self) {
+        self.wait_mark.store(self.recorded.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+
+    /// Whether a wait for every shader write here is left out: the switch is on and it would
+    /// repeat the last; counted as `which` if so.
+    pub(crate) fn skip_wait(&self, own: u64, which: usize) -> bool {
+        let repeated = (on() || skip_repeated()) && self.right_after_wait(own);
+        if repeated {
+            SKIPPED[which].fetch_add(1, Ordering::Relaxed);
+        }
+        repeated && skip_repeated()
+    }
 }
 
 /// What a place recorded: calls, and the barriers in them by kind.
@@ -110,6 +162,7 @@ fn short(place: &'static str) -> &'static str {
 
 /// One of the title's commands is recorded into `list`: drawing, or computing.
 pub(crate) fn work(list: &HostList, computing: bool) {
+    list.recorded.fetch_add(1, Ordering::Relaxed);
     if !on() {
         return;
     }
@@ -124,6 +177,11 @@ pub(crate) fn work(list: &HostList, computing: bool) {
     }
 }
 
+/// Our clamp's dispatch has been recorded into `list`.
+pub(crate) fn clamp_done(list: &HostList) {
+    list.recorded.fetch_add(1, Ordering::Relaxed);
+}
+
 /// Our batched clamp begins in `list` (a dispatch of ours among the title's commands).
 pub(crate) fn clamp(list: &HostList) {
     if !on() {
@@ -136,9 +194,162 @@ pub(crate) fn clamp(list: &HostList) {
     work(list, true);
 }
 
+/// The title's enhanced barrier calls by what they hold (see [`classify`]).
+const CLASSES: usize = 8;
+const CLASS_NAMES: [&str; CLASSES] = [
+    "waiting for nothing (every barrier's sync before is none or its access before is no access)",
+    "only textures changing layout, after no unordered writes",
+    "only textures, after unordered writes or keeping their layout",
+    "buffers or global, after unordered writes",
+    "buffers or global, after copies or other writes",
+    "buffers or global, after reads only",
+    "mixed textures with buffers or global",
+    "not readable as the PC's layout",
+];
+static CLASS: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
+/// Barriers in them, by kind: global, texture, buffer.
+static KINDS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Calls whose barriers wait only on computing (sync before compute shading), and those that
+/// split (begin or end a split barrier).
+static COMPUTE_ONLY: AtomicU64 = AtomicU64::new(0);
+static SPLIT: AtomicU64 = AtomicU64::new(0);
+
+const SYNC_SPLIT: u32 = 0x8000_0000;
+const SYNC_COMPUTE: u32 = 0x80;
+const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
+const ACCESS_UNORDERED: u32 = 0x10;
+/// Access bits that write: render target, unordered access, depth write, stream output,
+/// copy destination, resolve destination, acceleration structure write.
+const ACCESS_WRITES: u32 = 0x8 | 0x10 | 0x20 | 0x100 | 0x400 | 0x1000 | 0x8000;
+
+/// One barrier of a group: sync before, access before, layouts (textures), kind.
+struct One {
+    kind: u32,
+    sync_before: u32,
+    access_before: u32,
+    layouts: Option<(u32, u32)>,
+}
+
+/// Whether `[at, at + len)` is committed memory that can be read (no guard page, not
+/// inaccessible): the title's groups are read only if so, whatever their layout turns out to be.
+fn readable(at: usize, len: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
+    if at == 0 || at >= 0x0000_8000_0000_0000 {
+        return false;
+    }
+    let Some(end) = at.checked_add(len) else {
+        return false;
+    };
+    let mut p = at;
+    while p < end {
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        let n = unsafe { VirtualQuery(p as *const _, &mut info, size_of_val(&info)) };
+        if n == 0 || info.State != MEM_COMMIT || info.Protect & (PAGE_GUARD | PAGE_NOACCESS) != 0 || info.Protect == 0 {
+            return false;
+        }
+        p = info.BaseAddress as usize + info.RegionSize;
+    }
+    true
+}
+
+/// Reads the title's `count` barrier groups at `groups`, laid out as the PC's
+/// `D3D12_BARRIER_GROUP`s, if they look like them.
+///
+/// # Safety
+/// `groups` is the title's array of `count` groups, as it passed it.
+unsafe fn read_groups(count: u32, groups: *const u8) -> Option<Vec<One>> {
+    if groups.is_null() || count == 0 || count > 16 || !readable(groups as usize, count as usize * 16) {
+        return None;
+    }
+    let mut all = Vec::new();
+    for g in 0..count as usize {
+        // SAFETY: inside the title's array of groups (16 bytes each on the PC).
+        let (kind, n, at) = unsafe {
+            let base = groups.add(g * 16);
+            (base.cast::<u32>().read_unaligned(), base.add(4).cast::<u32>().read_unaligned(), base.add(8).cast::<u64>().read_unaligned())
+        };
+        let size = match kind {
+            0 => std::mem::size_of::<D3D12_GLOBAL_BARRIER>(),
+            1 => std::mem::size_of::<D3D12_TEXTURE_BARRIER>(),
+            2 => std::mem::size_of::<D3D12_BUFFER_BARRIER>(),
+            _ => return None,
+        };
+        if n == 0 || n > 64 || !at.is_multiple_of(4) || !readable(at as usize, n as usize * size) {
+            return None;
+        }
+        for b in 0..n as usize {
+            // SAFETY: the group's array of `n` barriers of that kind; the first four words of
+            // each are sync before and after, access before and after; a texture's layouts
+            // follow.
+            let words: [u32; 6] = unsafe {
+                let base = (at as *const u8).add(b * size).cast::<u32>();
+                std::array::from_fn(|i| if i < 4 || kind == 1 { base.add(i).read_unaligned() } else { 0 })
+            };
+            all.push(One {
+                kind,
+                sync_before: words[0],
+                access_before: words[2],
+                layouts: (kind == 1).then_some((words[4], words[5])),
+            });
+        }
+    }
+    Some(all)
+}
+
+/// The title's enhanced barrier call of `count` groups at `groups`, told apart by what it
+/// holds (counted when barriers are counted).
+///
+/// # Safety
+/// `groups` is the title's array of `count` groups, as it passed it.
+pub(crate) unsafe fn classify(count: u32, groups: *const u8) {
+    if !on() {
+        return;
+    }
+    // SAFETY: as the caller promises.
+    let Some(all) = (unsafe { read_groups(count, groups) }) else {
+        CLASS[CLASSES - 1].fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    for b in &all {
+        KINDS[(b.kind as usize).min(2)].fetch_add(1, Ordering::Relaxed);
+    }
+    if all.iter().any(|b| b.sync_before & SYNC_SPLIT != 0) {
+        SPLIT.fetch_add(1, Ordering::Relaxed);
+    }
+    if all.iter().all(|b| b.sync_before & !SYNC_SPLIT == SYNC_COMPUTE) {
+        COMPUTE_ONLY.fetch_add(1, Ordering::Relaxed);
+    }
+    let nothing = |b: &One| b.sync_before & !SYNC_SPLIT == 0 || b.access_before == ACCESS_NO_ACCESS;
+    let class = if all.iter().all(nothing) {
+        0
+    } else if all.iter().all(|b| b.kind == 1) {
+        let moved = all.iter().all(|b| {
+            nothing(b) || (b.layouts.is_some_and(|(before, after)| before != after) && b.access_before & ACCESS_UNORDERED == 0)
+        });
+        if moved { 1 } else { 2 }
+    } else if all.iter().any(|b| b.kind == 1) {
+        6
+    } else if all.iter().any(|b| !nothing(b) && b.access_before & ACCESS_UNORDERED != 0) {
+        3
+    } else if all.iter().any(|b| !nothing(b) && b.access_before & ACCESS_WRITES != 0) {
+        4
+    } else {
+        5
+    };
+    CLASS[class].fetch_add(1, Ordering::Relaxed);
+}
+
 /// For the frame-rate line: what was counted since the last one, per frame.
 pub(crate) fn line(frames: f64) {
-    if !on() || frames <= 0.0 {
+    if frames <= 0.0 {
+        return;
+    }
+    if !on() {
+        if skip_repeated() {
+            skipped_line(frames);
+        }
         return;
     }
     let places = PLACES.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
@@ -182,4 +393,37 @@ pub(crate) fn line(frames: f64) {
         n(clamps[1]),
     );
     tracing::info!("barrier calls per frame by the place that records them: {}", top.join("; "));
+    let classes = CLASS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let kinds = KINDS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let listed: Vec<String> = classes
+        .iter()
+        .zip(CLASS_NAMES)
+        .map(|(&c, name)| format!("{name} {:.0}", n(c)))
+        .collect();
+    tracing::info!(
+        "the title's enhanced barrier calls per frame, by what they hold: {} ({:.0} in all, holding {:.0} global, {:.0} texture and {:.0} buffer barriers; {:.0} waiting only on computing, {:.0} split)",
+        listed.join(", "),
+        n(classes.iter().sum()),
+        n(kinds[0]),
+        n(kinds[1]),
+        n(kinds[2]),
+        n(COMPUTE_ONLY.swap(0, Ordering::Relaxed)),
+        n(SPLIT.swap(0, Ordering::Relaxed)),
+    );
+    skipped_line(frames);
+}
+
+/// For the frame-rate line: the waits that repeated the last since the last line, per frame.
+fn skipped_line(frames: f64) {
+    let n = |v: u64| v as f64 / frames;
+    let skipped = SKIPPED.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    {
+        tracing::info!(
+            "waits for every shader write repeating the last with nothing recorded between, per frame ({} under VICTORY_SKIP_REPEATED_WAITS): {:.0} of the title's enhanced barriers, {:.0} of its other barriers, {:.0} batched clamps' first",
+            if skip_repeated() { "left out" } else { "recorded; left out" },
+            n(skipped[SKIPPED_GROUPS]),
+            n(skipped[SKIPPED_BARRIERS]),
+            n(skipped[SKIPPED_CLAMPS]),
+        );
+    }
 }

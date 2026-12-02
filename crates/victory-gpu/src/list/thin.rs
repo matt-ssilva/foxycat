@@ -733,7 +733,10 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     }
     0
 }
-extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
+extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    // Measurement: what they hold, while the title's groups are there (`VICTORY_BARRIER_COUNT`).
+    // SAFETY: the title's array of `count` groups.
+    unsafe { crate::barrier_count::classify(count, groups) };
     front(this).put(BARRIER_GROUPS, &[u64::from(count)]);
 }
 extern "system" fn viewports(this: This, count: u32, items: *const D3D12_VIEWPORT) {

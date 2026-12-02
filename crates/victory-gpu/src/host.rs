@@ -8,7 +8,7 @@
 #[cfg(windows)]
 #[allow(unused_imports)]
 use crate::barrier_count::Counted as _;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -1557,6 +1557,11 @@ pub(crate) struct HostList {
     /// The last of the title's commands recorded in this recording: 0 none, 1 drawing, 2
     /// computing (`VICTORY_BARRIER_COUNT`, [`crate::barrier_count`]).
     pub(crate) work_kind: std::sync::atomic::AtomicU8,
+    /// What has been recorded into this recording so far, counted (title calls, the
+    /// title's commands, our clamps), and that count right after the last wait for every
+    /// shader write (`VICTORY_SKIP_REPEATED_WAITS`, [`crate::barrier_count`]).
+    pub(crate) recorded: AtomicU64,
+    pub(crate) wait_mark: AtomicU64,
 }
 
 /// A list's prelude: an allocator and a closed list.
@@ -5175,6 +5180,8 @@ impl Host {
                 probe_state: std::sync::atomic::AtomicU8::new(0),
                 probe: Mutex::default(),
                 work_kind: std::sync::atomic::AtomicU8::new(0),
+                recorded: AtomicU64::new(0),
+                wait_mark: AtomicU64::new(u64::MAX),
             })
         }
     }
@@ -7966,6 +7973,8 @@ impl HostList {
         // What the card's stamps in it said, if it was stamped (`VICTORY_GPU_PROBE`).
         self.probe_harvest();
         self.work_kind.store(0, Ordering::Relaxed);
+        self.recorded.store(0, Ordering::Relaxed);
+        self.wait_mark.store(u64::MAX, Ordering::Relaxed);
         // Before the epoch moves on below.
         let left_open = self.still_left_open();
         self.changed_something();
@@ -8035,6 +8044,7 @@ impl HostList {
     /// is recorded first ([`crate::indirect::merge`]).
     pub(crate) fn title_call(&self) {
         self.title_calls.fetch_add(1, Ordering::Relaxed);
+        self.recorded.fetch_add(1, Ordering::Relaxed);
         self.flush_indirect();
         self.probe_starts();
     }
@@ -8061,6 +8071,7 @@ impl HostList {
             && let Some(held) = held.take()
         {
             self.holding.store(false, Ordering::Relaxed);
+            self.recorded.fetch_add(1, Ordering::Relaxed);
             held.record(&self.list, run);
         }
     }

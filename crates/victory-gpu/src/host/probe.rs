@@ -541,6 +541,8 @@ impl HostList {
     pub(crate) fn probe_clamp(&self, begins: bool) {
         if begins {
             crate::barrier_count::clamp(self);
+        } else {
+            crate::barrier_count::clamp_done(self);
         }
         if !self.probing() {
             return;
