@@ -7988,7 +7988,7 @@ impl ListViews {
                 LIST_VIEW_COUNTS[i].fetch_add(std::mem::take(n), Relaxed);
             }
         }
-        if self.recordings.iter().any(|&r| r == recording) {
+        if self.recordings.contains(&recording) {
             return;
         }
         if self.recordings.len() >= keep_recordings() || self.next >= Self::SLOTS / 4 * 3 {
