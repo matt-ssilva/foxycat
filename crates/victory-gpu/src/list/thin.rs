@@ -521,6 +521,11 @@ pub(crate) fn line(frames: f64) {
         in_order()
     );
     tracing::info!("{}", crate::descriptor::host::list_views_line(frames));
+    let [asked, found] = [0, 1].map(|i| crate::draw::READIED[i].swap(0, Relaxed) as f64 / frames);
+    tracing::info!(
+        "views brought up to date for draws per frame: {asked:.0}, {found:.0} of them already up to date at the list's epoch (VICTORY_READY_VIEWS); lists holding what their own copies of views show: {} (VICTORY_LIST_HOLDS)",
+        crate::descriptor::host::list_holds()
+    );
 }
 
 #[inline]

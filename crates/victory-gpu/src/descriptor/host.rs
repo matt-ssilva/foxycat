@@ -173,6 +173,10 @@ pub(crate) struct HostHeap {
     /// waited for most (5.6 % of their time, profile waits-1: each descriptor
     /// made for a draw takes it, and lets go of what the slot held under it).
     kept: Box<[Mutex<Option<ID3D12Resource>>]>,
+    /// The dynamic slots whose `kept` holds a resource: a list's own copy of
+    /// a view ([`HostHeap::make_listed_into`] with [`Holds`]) lets go of what
+    /// such a slot held without taking its lock when the slot holds nothing.
+    holding: Slots,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Vec<bool>)>,
@@ -2428,6 +2432,7 @@ impl HostHeap {
             waiting: Mutex::default(),
             away: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
+            holding: Slots::new((count + extra) as usize),
             next: Mutex::new((0, vec![false; extra as usize])),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
@@ -3917,7 +3922,7 @@ impl HostHeap {
     #[allow(dead_code)]
     pub(crate) fn make_listed(&self, recording: u64, words: [u32; 3], index: u32) -> Option<Listed> {
         let mut batch = TableBatch::default();
-        let out = self.make_listed_into(recording, words, index, |_| false, &mut batch);
+        let out = self.make_listed_into(recording, words, index, |_| false, &mut batch, None);
         self.flush_table_batch(&mut batch);
         out.map(|(listed, _)| listed)
     }
@@ -3925,6 +3930,10 @@ impl HostHeap {
     /// As [`HostHeap::make_listed`], queueing descriptor copies and retired
     /// resources into `batch` and optionally cloning the cached [`View`] within
     /// the same thread-local lookup when `need_view` returns true.
+    ///
+    /// With `holds` (the list's, [`list_holds`]), the resource the view shows
+    /// is held by the list until its dynamic slots are given back, not by the
+    /// slot: see [`Holds`].
     pub(crate) fn make_listed_into(
         &self,
         recording: u64,
@@ -3932,6 +3941,7 @@ impl HostHeap {
         index: u32,
         need_view: impl FnOnce(Listed) -> bool,
         batch: &mut TableBatch,
+        holds: Option<&mut Holds>,
     ) -> Option<(Listed, Option<View>)> {
         if self.sampler {
             return None;
@@ -3963,8 +3973,23 @@ impl HostHeap {
                     self.clear_twin(index);
                 }
                 self.write_stride(index, made.stride_word);
-                if let Some(old) = self.replace_kept_ref(index, made.kept.as_ref()) {
-                    batch.retired.push(old);
+                match holds {
+                    Some(holds) => {
+                        if let Some(resource) = made.kept.as_ref() {
+                            holds.hold(resource);
+                        }
+                        // What the slot held before, from a view made in place.
+                        if self.holding.remove(index)
+                            && let Some(old) = self.replace_kept(index, None)
+                        {
+                            batch.retired.push(old);
+                        }
+                    }
+                    None => {
+                        if let Some(old) = self.replace_kept_ref(index, made.kept.as_ref()) {
+                            batch.retired.push(old);
+                        }
+                    }
                 }
                 let view = need_view(made.listed).then(|| made.view.clone());
                 (made.listed, view)
@@ -4126,7 +4151,21 @@ impl HostHeap {
         if slot.as_ref().map(Interface::as_raw) == resource.as_ref().map(Interface::as_raw) {
             return None;
         }
+        self.note_holding(index, resource.is_some());
         std::mem::replace(&mut *slot, resource)
+    }
+
+    /// Dynamic slot `index` holds a resource in `kept`, or not ([`HostHeap::holding`]).
+    /// Under the slot's lock.
+    fn note_holding(&self, index: u32, holds: bool) {
+        if index < self.count {
+            return;
+        }
+        if holds {
+            self.holding.put(index);
+        } else {
+            self.holding.remove(index);
+        }
     }
 
     /// As [`HostHeap::keep`], borrowing `resource` so a slot that already
@@ -4140,6 +4179,7 @@ impl HostHeap {
         if slot.as_ref().map(Interface::as_raw) == resource.map(Interface::as_raw) {
             return None;
         }
+        self.note_holding(index, resource.is_some());
         std::mem::replace(&mut *slot, resource.cloned())
     }
 
@@ -7789,6 +7829,53 @@ pub(crate) struct TableBatch {
     dsts: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
     srcs: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
     retired: Vec<ID3D12Resource>,
+}
+
+/// The resources a list's dynamic slots show through its own copies of views
+/// ([`HostHeap::make_listed_into`]), each held once, until the slots are
+/// given back (`crate::draw::State::tables_done`), then let go behind the
+/// submissions that may still read them ([`crate::host::retire_resources`]).
+///
+/// Why: each slot held its own reference, under its own lock, and let go of
+/// what it held before (the slot's last list's): some 110,000 slots a frame
+/// in the world, an `AddRef` and later a `Release` each on the same few
+/// hundred buffers from five threads, and a retirement each. In the profile
+/// of perf10, 9.1 % of the translating threads' time went to the slots'
+/// references and 1.7 % to the retirements. The slots live exactly as long
+/// as the list's tables: the list holds for them, as DXVK holds what a
+/// command list uses for that command list, not for each descriptor.
+/// `VICTORY_LIST_HOLDS=0`: each slot holds its own, as before.
+#[derive(Default)]
+pub(crate) struct Holds {
+    /// Of the resources held: their addresses, which none of them can give up
+    /// while held.
+    seen: std::collections::HashSet<usize, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    held: Vec<ID3D12Resource>,
+}
+
+impl Holds {
+    fn hold(&mut self, resource: &ID3D12Resource) {
+        use windows::core::Interface;
+        if self.seen.insert(resource.as_raw() as usize) {
+            self.held.push(resource.clone());
+        }
+    }
+
+    /// The slots are given back: what they showed is let go behind the
+    /// submissions that may still read it.
+    pub(crate) fn let_go(&mut self) {
+        if !self.held.is_empty() {
+            crate::host::retire_resources(std::mem::take(&mut self.held));
+        }
+        self.seen.clear();
+    }
+}
+
+/// Whether a list holds what its own copies of views show ([`Holds`]);
+/// `VICTORY_LIST_HOLDS=0`: each dynamic slot holds its own, as before.
+pub(crate) fn list_holds() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_HOLDS").is_none_or(|v| v != "0"))
 }
 
 impl TableBatch {

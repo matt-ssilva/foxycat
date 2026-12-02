@@ -1520,6 +1520,10 @@ pub(crate) struct HostList {
     /// depends on ([`HostList::changed_something`]); no two lists have the
     /// same.
     epoch: std::sync::atomic::AtomicU64,
+    /// The views brought up to date for a draw at an epoch of the list, by a hash of the view
+    /// and how it is read ([`HostList::readied`]): bringing them up to date again before
+    /// the epoch moves on finds nothing to do.
+    readied: Mutex<(u64, std::collections::HashSet<u64, std::hash::BuildHasherDefault<AddressHash>>)>,
     /// The title calls that may record into the list ([`HostList::title_call`]).
     title_calls: std::sync::atomic::AtomicU64,
     /// The run of indirect executions the list's last one belongs to
@@ -5147,6 +5151,7 @@ impl Host {
                 batch_args: Mutex::default(),
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
+                readied: Mutex::default(),
                 title_calls: std::sync::atomic::AtomicU64::new(0),
                 indirect_run: Mutex::default(),
                 holding: std::sync::atomic::AtomicBool::new(false),
@@ -8003,6 +8008,27 @@ impl HostList {
     /// See [`HostList::changed_something`].
     pub(crate) fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Relaxed)
+    }
+
+    /// Whether the view `key` names (a hash of the view and how it is read) was brought up to
+    /// date for a draw of this list since its epoch last moved on: then again finds nothing
+    /// to do (`crate::draw`'s `readable`, `VICTORY_READY_VIEWS`).
+    pub(crate) fn readied(&self, key: u64) -> bool {
+        let epoch = self.epoch();
+        let readied = self.readied.lock().unwrap_or_else(|e| e.into_inner());
+        readied.0 == epoch && readied.1.contains(&key)
+    }
+
+    /// The view `key` names was brought up to date for a draw, as the list is now (its epoch
+    /// after it: bringing it up to date may have moved it on).
+    pub(crate) fn note_readied(&self, key: u64) {
+        let epoch = self.epoch();
+        let mut readied = self.readied.lock().unwrap_or_else(|e| e.into_inner());
+        if readied.0 != epoch {
+            readied.0 = epoch;
+            readied.1.clear();
+        }
+        readied.1.insert(key);
     }
 
     /// A title call that may record into the list (all but indirect
