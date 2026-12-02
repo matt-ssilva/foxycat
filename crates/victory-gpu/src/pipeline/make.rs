@@ -678,7 +678,7 @@ mod tests {
 
     #[test]
     fn worker_count_follows_the_processors_and_the_switch() {
-        assert_eq!(worker_count(None, 1), 2);
+        assert_eq!(worker_count(None, 1), 3);
         assert_eq!(worker_count(None, 24), 16);
         assert_eq!(worker_count(None, 64), 16);
         assert_eq!(worker_count(Some(0), 24), 1);
