@@ -6111,13 +6111,14 @@ pub(crate) static TABLE_CBVS_BOUND: AtomicU64 = AtomicU64::new(0);
 pub(crate) static TABLE_CBVS_EMPTY: AtomicU64 = AtomicU64::new(0);
 
 /// The host address a root CBV reads `size` bytes of title memory at `address` through, as of
-/// the list's submission: a copy into the list's upload memory, as a table made afresh had
-/// (one for every ask until the list next writes title memory). Not the buffer's host copy,
+/// the list's submission: a copy the card makes from the bytes' host copy, as it made one for
+/// a table made afresh ([`HostList::fill_card`]; one for every ask until the list next writes
+/// title memory). Not the buffer's host copy,
 /// even on 256 bytes: the title's ring of constants lies in a buffer its skinning passes write
 /// on the card, and bringing that copy up to date at submission waited for the flights writing
 /// it (perf12: 14 to 19 ms a frame of the submitting thread's, 330 refreshes one at a time).
 fn table_cbv(list: &HostList, address: u64, size: u32) -> Option<u64> {
-    list.fill_scratch(address as *const u8, u64::from(size.max(16)))
+    list.fill_card(address as *const u8, u64::from(size.max(16)))
 }
 
 /// Since the last line of the log, the tables of draws gone through: read where the title's

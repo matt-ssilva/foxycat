@@ -7986,9 +7986,13 @@ impl<'a> Lower<'a> {
     /// a place fixed in the code, if it is to be bound as a root CBV of the host's
     /// ([`super::table_root_cbvs`]): the place is one the used-resource list names as a constant
     /// buffer (the host finds the descriptor there), the load adds nothing computed to the
-    /// table's address, every lane reads the same one, and the root signature has room. A
-    /// stage's parameters stay within 31 dwords (62 for a compute program, alone in its root
-    /// signature), counting 4 dwords for each root view of the title's and 8 for ours.
+    /// table's address, every lane reads the same one, and the root signature has room for
+    /// them at least as one table of the host's (one dword: the host makes them root CBVs, two
+    /// dwords each, where all of them fit, `crate::pipeline` of victory-gpu): a stage's other
+    /// parameters within 30 dwords (61 for a compute program, alone in its root signature),
+    /// counting 4 dwords for each root view of the title's and 8 for ours. (perf12 also left
+    /// room for two dwords each here, and most stayed in the heap: 10,000 to 17,000 tables a
+    /// frame still made afresh for them.)
     fn table_root_cbv(&self, src: &Source, load: Site, first: u8) -> Option<(u8, u32)> {
         if !super::table_root_cbvs() || self.x.res.waterfall.loads.contains(&load) {
             return None;
@@ -8017,8 +8021,8 @@ impl<'a> Lower<'a> {
         let user = layout.iter().map(|p| u32::from(p.user_data) + p.sgprs.max(1)).max().unwrap_or(0).next_multiple_of(4);
         let views = layout.iter().filter(|p| p.root == RootType::Descriptor).count() as u32;
         let limit = if self.x.native.stage == HwStage::Cs { 62 } else { 31 };
-        let used = user + 4 * views + 8 + 2 * self.s.table_cbvs.len() as u32;
-        (used + 2 <= limit && self.s.table_cbvs.len() < 8).then_some((u.slot, dword))
+        let used = user + 4 * views + 8;
+        (used + 1 <= limit && self.s.table_cbvs.len() < 16).then_some((u.slot, dword))
     }
 
     /// A handle for the descriptor `src` read at `site`.

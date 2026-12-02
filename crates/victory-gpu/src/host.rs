@@ -2962,6 +2962,9 @@ struct Deferred {
     /// Scratch memory [`HostList::fill_scratch`] fills since the list last
     /// wrote title memory (source, bytes): its host address.
     filled: std::collections::HashMap<(usize, usize), u64, std::hash::BuildHasherDefault<AddressHash>>,
+    /// Memory the card can write that [`HostList::fill_card`] hands out: the pooled buffer, its
+    /// host address, its CPU address, the bytes handed out of it, its size.
+    card_chunk: Option<(ID3D12Resource, u64, usize, u64, u64)>,
     /// Textures whose contents the list brings up to date.
     textures: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
@@ -8620,6 +8623,48 @@ impl HostList {
         let (gpu, to) = self.scratch(len)?;
         self.defer_fill(to, src, len as usize);
         self.deferred().filled.insert(key, gpu);
+        Some(gpu)
+    }
+
+    /// `len` bytes of title memory at `src` as of the list's submission, at the host address
+    /// returned (on 256 bytes), in memory the card can write: when the card does the list's
+    /// steps ([`card_steps`]) it fills it from the bytes' host copy, in order with what the
+    /// card writes there, as it fills a table's constant buffer; else it is filled at
+    /// submission, as [`HostList::fill_scratch`] fills. One fill for every ask until the list
+    /// next writes title memory. (A fill of upload memory by the processor reads title memory,
+    /// and waits for the flights that write it: 65 ms a frame of the submitting thread's for
+    /// the constant buffers of tables bound as root CBVs, perf12b.)
+    pub(crate) fn fill_card(&self, src: *const u8, len: u64) -> Option<u64> {
+        if card_steps::stage() <= 1 {
+            return self.fill_scratch(src, len);
+        }
+        let key = (src as usize, len as usize);
+        let room = len.max(1).next_multiple_of(256);
+        {
+            let mut d = self.deferred();
+            if let Some(&gpu) = d.filled.get(&key) {
+                return Some(gpu);
+            }
+            if let Some((buffer, gpu, data, used, size)) = d.card_chunk.as_mut()
+                && *used + room <= *size
+            {
+                let (at, buffer) = (*used, buffer.clone());
+                *used += room;
+                let (gpu, dst) = (*gpu + at, (*data + at as usize) as *mut u8);
+                d.copies.push(Step::Fill(dst as usize, src as usize, len as usize, Some(card_steps::FillTo::At(buffer, at))));
+                d.filled.insert(key, gpu);
+                return Some(gpu);
+            }
+        }
+        const CHUNK: u64 = 64 << 10;
+        let size = room.max(CHUNK);
+        let (buffer, data) = self.upload(host()?, size)?;
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let mut d = self.deferred();
+        d.copies.push(Step::Fill(data as usize, src as usize, len as usize, Some(card_steps::FillTo::At(buffer.clone(), 0))));
+        d.card_chunk = Some((buffer, gpu, data as usize, room, size));
+        d.filled.insert(key, gpu);
         Some(gpu)
     }
 

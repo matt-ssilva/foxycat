@@ -361,6 +361,8 @@ pub(super) enum FillTo {
     Slot(usize, u32),
     /// A buffer the card can write, filled from its beginning.
     Buffer(ID3D12Resource),
+    /// A buffer the card can write, filled from that many bytes in.
+    At(ID3D12Resource, u64),
 }
 
 /// Title memory something in the air writes: the host copy it goes through
@@ -828,6 +830,8 @@ enum To {
     Slot(usize, u32),
     /// A buffer's beginning.
     Buffer(ID3D12Resource),
+    /// A buffer, that many bytes in.
+    At(ID3D12Resource, u64),
 }
 
 /// Records a level of what [`stage`] describes into `list` (open): `reads`
@@ -1125,6 +1129,7 @@ impl Host {
                 _ => match dests[i].take() {
                     Some(FillTo::Slot(heap, index)) => To::Slot(heap, index),
                     Some(FillTo::Buffer(buffer)) => To::Buffer(buffer),
+                    Some(FillTo::At(buffer, at)) => To::At(buffer, at),
                     None => continue,
                 },
             };
@@ -1200,6 +1205,7 @@ impl Host {
                 match &op.to {
                     To::Copy(to, dst) => writes.push((&to.buffer, to.offset(*dst as u64), op.at, len)),
                     To::Buffer(buffer) => writes.push((buffer, 0, op.at, len)),
+                    To::At(buffer, at) => writes.push((buffer, *at, op.at, len)),
                     To::Slot(..) => {}
                 }
             }
@@ -1300,7 +1306,7 @@ fn noted(ops: &[Op]) {
     for op in ops {
         let (to, dst) = match &op.to {
             To::Copy(to, dst) => (to.span(), *dst),
-            To::Slot(..) | To::Buffer(_) => ((0, 0), 0),
+            To::Slot(..) | To::Buffer(_) | To::At(..) => ((0, 0), 0),
         };
         let e = noted.entry((op.len, op.from.0.span(), to)).or_default();
         *e = (e.0 + 1, op.from.1, dst);
